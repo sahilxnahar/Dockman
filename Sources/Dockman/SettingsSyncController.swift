@@ -181,6 +181,7 @@ final class SettingsSyncController: ObservableObject {
         controller.recordUndo()
         controller.config = SettingsSync.merge(remote: config, into: local)
         controller.persistAndReconcile()
+        controller.syncMirroredDocks()   // mirror Docks show this Mac's own Dock, never another Mac's list
         applying = false
         localHash = SettingsSync.hash(controller.config)
     }

@@ -129,7 +129,7 @@ public final class UserScripts {
             try? fm.moveItem(at: url, to: old)
         }
         if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile(); handle.write(data); try? handle.close()
+            _ = try? handle.seekToEnd(); try? handle.write(contentsOf: data); try? handle.close()   // throwing API: a full disk must not crash Dockman
         } else {
             fm.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
         }

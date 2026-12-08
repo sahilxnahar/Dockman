@@ -34,6 +34,7 @@ extension DockContentView {
     /// nil when the drag isn't a window tile, so the other drop handling runs.
     func windowDropOperation(_ sender: NSDraggingInfo) -> NSDragOperation? {
         guard sender.draggingPasteboard.types?.contains(WindowDrag.type) == true else { return nil }
+        guard sender.draggingSource != nil else { return [] }   // only Dockman's own preview tiles, never another app's drag
         let hit = windowDropTarget(sender)
         for case let cell as DockItemCell in allCells where cell.item == .widget(.desktops) {
             Self.showSegments(on: cell, count: hit?.cell === cell ? hit!.spaces.count : 0, hovered: hit?.index)
@@ -44,6 +45,7 @@ extension DockContentView {
     /// nil when the drag isn't a window tile.
     func performWindowDrop(_ sender: NSDraggingInfo) -> Bool? {
         guard sender.draggingPasteboard.types?.contains(WindowDrag.type) == true else { return nil }
+        guard sender.draggingSource != nil else { return false }   // only Dockman's own preview tiles, never another app's drag
         let hit = windowDropTarget(sender)
         clearWindowDrop()
         guard let hit, let s = sender.draggingPasteboard.string(forType: WindowDrag.type),

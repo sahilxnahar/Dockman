@@ -132,6 +132,7 @@ public final class DockController {
             views[uuid] = nil
             // A display unplugged while its Dock was revealed must come back hidden (audit 20).
             revealed[uuid] = nil
+            attached.remove(uuid); overlapped.remove(uuid); pressure[uuid] = nil; cornerRevealedAt[uuid] = nil
             hideWork.removeValue(forKey: uuid)?.cancel()
             revealWork.removeValue(forKey: uuid)?.cancel()
         }
@@ -232,7 +233,7 @@ public final class DockController {
         revealWork.removeAll()
         moveObservers.values.forEach(NotificationCenter.default.removeObserver)
         moveObservers.removeAll()
-        revealed.removeAll(); overlapped.removeAll(); pressure.removeAll()
+        revealed.removeAll(); overlapped.removeAll(); pressure.removeAll(); attached.removeAll(); cornerRevealedAt.removeAll()
         windows.removeAll()
         views.removeAll()
         isOrphaned = false
@@ -241,6 +242,14 @@ public final class DockController {
     // MARK: - Keyboard focus
 
     public var onFocusNextDock: (() -> Void)?
+
+    /// What `openItem(number:)` would open, chosen the same way.
+    public func describeItem(number: Int) -> String? {
+        let visible = windows.filter { $0.value.isOnActiveSpace && $0.value.isVisible }
+        let mouse = NSEvent.mouseLocation
+        let uuid = visible.first(where: { screen(for: $0.key)?.frame.contains(mouse) == true })?.key ?? visible.first?.key
+        return uuid.flatMap { views[$0] }?.describeItem(number: number)
+    }
 
     /// Open icon `number` of this Dock on the screen under the cursor, or (unless `underPointerOnly`)
     /// on any screen where it shows.
@@ -376,6 +385,10 @@ public final class DockController {
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path),
                                                configuration: configuration, completionHandler: nil)
         case .file(let path, _):
+            if SyncedFiles.needsConfirmation(path) {   // came from another Mac's synced settings
+                guard DockContentView.confirmOpen(path) else { return }
+                SyncedFiles.trust(path)
+            }
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         default:
             break

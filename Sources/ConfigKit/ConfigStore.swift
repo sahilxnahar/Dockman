@@ -39,8 +39,6 @@ public final class ConfigStore {
         var c = config
         // v1 → v2: `Behavior` introduced (defaults applied at decode time).
         if c.schemaVersion < 2 { c.schemaVersion = 2 }
-        // Never downgrade a newer file we don't understand.
-        c.schemaVersion = max(c.schemaVersion, config.schemaVersion)
         return c
     }
 
@@ -51,10 +49,12 @@ public final class ConfigStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config)
 
-        if FileManager.default.fileExists(atPath: fileURL.path) {
+        // Write through a symlinked config.json (e.g. into a dotfiles repo) instead of replacing the link.
+        let target = fileURL.resolvingSymlinksInPath()
+        if FileManager.default.fileExists(atPath: target.path) {
             try? FileManager.default.removeItem(at: backupURL)
-            try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+            try? FileManager.default.copyItem(at: target, to: backupURL)
         }
-        try data.write(to: fileURL, options: .atomic)
+        try data.write(to: target, options: .atomic)
     }
 }

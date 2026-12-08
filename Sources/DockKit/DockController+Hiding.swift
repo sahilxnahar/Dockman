@@ -105,7 +105,7 @@ extension DockController {
     /// Like the macOS Dock: stay up while one of its stacks, menus or window previews is
     /// open, or while something is being dragged, so there is always somewhere to drop it.
     private func isHeldOpen(_ uuid: String) -> Bool {
-        views[uuid]?.folderPopover?.isShown == true || NSEvent.pressedMouseButtons & 1 != 0
+        views[uuid]?.folderPopover?.isShown == true || views[uuid]?.folderLoad != nil || NSEvent.pressedMouseButtons & 1 != 0
             || MainActor.assumeIsolated { WindowPreview.shared.isShowing(from: views[uuid]) }
     }
 
@@ -157,6 +157,10 @@ extension DockController {
             anim.timingFunction = CAMediaTimingFunction(name: visible ? .easeOut : .easeIn)
             layer.sublayerTransform = to
             layer.add(anim, forKey: "autohide-slide")
+        } else if let layer = panel.contentView?.layer {
+            // Reduce Motion only fades, so contents left offset by an earlier slide must return to rest.
+            layer.removeAnimation(forKey: "autohide-slide")
+            layer.sublayerTransform = CATransform3DIdentity
         }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = visible ? 0.18 : 0.28

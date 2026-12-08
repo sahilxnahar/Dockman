@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: DockmanController!
     private var statusItem: StatusItemController!
     private var quitSignals: [DispatchSourceSignal] = []
+    private var linkPromptOpen = false
+    private var lastLinkPrompt = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // `kill`, logout and Terminal ⌃C skip applicationWillTerminate, which would leave the
@@ -78,16 +80,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSSound.beep()
             return
         }
-        if DockmanURL.externalNeedsConfirmation(command), !confirmLink(command, dockName: dock.name) { return }
+        if DockmanURL.externalNeedsConfirmation(command) {
+            // One prompt at a time, and none for a few seconds after one: a page can't keep firing links.
+            guard !linkPromptOpen, Date().timeIntervalSince(lastLinkPrompt) > 3 else { NSSound.beep(); return }
+            var target: String?
+            if case .open(_, let n) = command {
+                target = controller.describeItem(dock: id, number: n)
+                guard target != nil else { NSSound.beep(); return }
+            }
+            linkPromptOpen = true
+            let allowed = confirmLink(command, dockName: dock.name, target: target)
+            linkPromptOpen = false
+            lastLinkPrompt = Date()
+            if !allowed { return }
+            // runModal keeps main-queue work (mirror/sync reloads) running, so item N may have changed under the prompt.
+            if case .open(_, let n) = command, controller.describeItem(dock: id, number: n) != target {
+                NSSound.beep(); return
+            }
+        }
         controller.handle(command)
     }
 
     /// Asks every time: a remembered "yes" would let any app reuse the permission silently.
-    private func confirmLink(_ command: DockmanURL.Command, dockName: String) -> Bool {
+    private func confirmLink(_ command: DockmanURL.Command, dockName: String, target: String?) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Allow a link to \(command.verb) the Dock “\(dockName)”?"
         alert.informativeText = "Another app or a web page sent Dockman this request. "
             + "If you didn't just click a Dockman link, choose Don't Allow."
+            + (target.map { "\n\nIt will open:\n\($0)" } ?? "")
         alert.addButton(withTitle: "Don't Allow")
         alert.addButton(withTitle: "Allow")
         NSApp.activate(ignoringOtherApps: true)

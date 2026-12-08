@@ -157,7 +157,8 @@ final class NextEventCache {
 
     /// The cached line (dropped once that event has ended); refreshes in the background when stale.
     func line(now: Date = Date()) -> String? {
-        if now.timeIntervalSince(fetchedAt) >= Self.maxAge { refresh() }
+        if store == nil { start() }   // access may have been granted after the shelf started
+        else if now.timeIntervalSince(fetchedAt) >= Self.maxAge { refresh() }
         guard let cached, cached.end > now else { return nil }
         return cached.line
     }

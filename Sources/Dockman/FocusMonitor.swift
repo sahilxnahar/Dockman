@@ -15,8 +15,13 @@ final class FocusMonitor {
 
     /// All Focus mode names defined on this Mac ("Work", "Personal", …); empty if unreadable.
     func modeNames() -> [String] {
-        modeIDsToNames().values.sorted()
+        // Settings asks on every re-render; re-read the disk at most every few seconds.
+        if let cached = namesCache, Date().timeIntervalSince(cached.at) < 5 { return cached.names }
+        let names = modeIDsToNames().values.sorted()
+        namesCache = (Date(), names)
+        return names
     }
+    private var namesCache: (at: Date, names: [String])?
 
     func start() {
         guard source == nil else { return }

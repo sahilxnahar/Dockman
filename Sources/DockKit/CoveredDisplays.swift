@@ -21,6 +21,7 @@ public enum CoveredDisplays {
         let rects = info.compactMap { w -> CGRect? in
             guard (w[kCGWindowLayer as String] as? Int) == 0,
                   (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,   // invisible overlays cover nothing
                   let bounds = w[kCGWindowBounds as String] as? NSDictionary else { return nil }
             return CGRect(dictionaryRepresentation: bounds)
         }

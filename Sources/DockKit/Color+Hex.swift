@@ -5,7 +5,7 @@ extension NSColor {
     public convenience init?(hex: String) {
         var s = hex.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("#") { s.removeFirst() }
-        guard s.count == 6 || s.count == 8, let value = UInt32(s, radix: 16) else { return nil }
+        guard s.count == 6 || s.count == 8, s.allSatisfy(\.isHexDigit), let value = UInt32(s, radix: 16) else { return nil }
         let r, g, b, a: CGFloat
         if s.count == 8 {
             r = CGFloat((value >> 24) & 0xFF) / 255

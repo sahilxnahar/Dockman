@@ -76,4 +76,39 @@ final class LinkSafetyTests: XCTestCase {
         XCTAssertFalse(DockmanURL.isExecutableFile("/bin"))
         XCTAssertFalse(DockmanURL.isExecutableFile("/definitely/not/here"))
     }
+
+    func testSyncedRunnableFilesAskOnceAndLocalOnesNever() {
+        let defaults = UserDefaults(suiteName: "SyncedFilesTests")!
+        defaults.removePersistentDomain(forName: "SyncedFilesTests")
+        SyncedFiles.defaults = defaults
+        defer { SyncedFiles.defaults = .standard; defaults.removePersistentDomain(forName: "SyncedFilesTests") }
+        let local: [DockItem] = [.file(path: "/x/mine.sh", label: nil)]
+        let incoming: [DockItem] = local + [.file(path: "/x/new.command", label: nil), .file(path: "/x/doc.txt", label: nil)]
+        SyncedFiles.markNew(incoming: incoming, local: local)
+        XCTAssertTrue(SyncedFiles.needsConfirmation("/x/new.command"))
+        XCTAssertFalse(SyncedFiles.needsConfirmation("/x/mine.sh"))
+        XCTAssertFalse(SyncedFiles.needsConfirmation("/x/doc.txt"))
+        SyncedFiles.trust("/x/new.command")
+        XCTAssertFalse(SyncedFiles.needsConfirmation("/x/new.command"))
+        // A trailing slash is the same file: search hands over URL.path, which drops it.
+        SyncedFiles.markNew(incoming: [.file(path: "/x/b.pkg/", label: nil)], local: [])
+        XCTAssertTrue(SyncedFiles.needsConfirmation("/x/b.pkg"))
+    }
+
+    func testSyncedSymlinkIsJudgedByItsTarget() throws {
+        let defaults = UserDefaults(suiteName: "SyncedFilesSymlinkTests")!
+        defaults.removePersistentDomain(forName: "SyncedFilesSymlinkTests")
+        SyncedFiles.defaults = defaults
+        defer { SyncedFiles.defaults = .standard; defaults.removePersistentDomain(forName: "SyncedFilesSymlinkTests") }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("symlink-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let target = dir.appendingPathComponent("x.terminal")
+        try "x".write(to: target, atomically: true, encoding: .utf8)   // no exec bit
+        let link = dir.appendingPathComponent("notes.txt")
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        SyncedFiles.markNew(incoming: [.file(path: link.path, label: nil)], local: [])
+        XCTAssertTrue(SyncedFiles.needsConfirmation(link.path))
+    }
 }

@@ -37,7 +37,13 @@ struct PreviewCostSection: View {
     private func start() {
         stop()
         sample()
-        let t = Timer(timeInterval: 1, repeats: true) { _ in MainActor.assumeIsolated { sample() } }
+        let t = Timer(timeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                // The Settings window is reused, so onDisappear/onAppear may not fire on close and reopen:
+                // keep the timer and sample only while the window is on screen.
+                if NSApp.windows.first(where: { $0.identifier == SettingsWindowController.identifier })?.isVisible == true { sample() }
+            }
+        }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }

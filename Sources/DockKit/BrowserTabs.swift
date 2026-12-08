@@ -101,10 +101,10 @@ enum BrowserTabs {
         var used = Set<Int>()
         var result = [Int?](repeating: nil, count: titles.count)
         for (i, title) in titles.enumerated() {
-            let j = windows.indices.first { j in
-                let name = windows[j].name
-                return !used.contains(j) && !name.isEmpty && (title == name || title.hasPrefix(name))
-            }
+            // Longest matching name wins (exact beats prefix); ties go to the earlier window.
+            let j = windows.indices
+                .filter { j in let name = windows[j].name; return !used.contains(j) && !name.isEmpty && title.hasPrefix(name) }
+                .max { (windows[$0].name.count, $1) < (windows[$1].name.count, $0) }
             if let j { result[i] = j; used.insert(j) }
         }
         if titles.count == windows.count {

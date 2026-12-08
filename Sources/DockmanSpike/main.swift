@@ -43,7 +43,7 @@ func mainDisplayUUID() -> String? {
     return CFUUIDCreateString(nil, cf) as String?
 }
 
-let screen = NSScreen.main ?? NSScreen.screens.first!
+guard let screen = NSScreen.main ?? NSScreen.screens.first else { line("❌ FAIL: no screen (no GUI session?)"); exit(3) }
 let size = NSSize(width: 360, height: 84)
 let frame = NSRect(x: screen.frame.midX - size.width / 2,
                    y: screen.frame.minY + 48,

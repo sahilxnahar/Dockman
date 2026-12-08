@@ -294,11 +294,6 @@ extension DockContentView {
         guard let path = sender.representedObject as? String else { return }
         onCustomIconChanged?(path, nil)
     }
-    @objc func ctxRemove(_ sender: NSMenuItem) {
-        guard let cell = sender.representedObject as? DockItemCell, let index = cell.modelIndex else { return }
-        DockSound.play(.remove)
-        onItemsChanged?(DockItemOps.removeAt(items, index))
-    }
     @objc func ctxKeep(_ sender: NSMenuItem) {
         guard let cell = sender.representedObject as? DockItemCell else { return }
         // Zone cells may carry a window title as their label (minimised windows); pin the plain app, once.
@@ -308,18 +303,6 @@ extension DockContentView {
             item = .app(bundlePath: path, label: nil)
         }
         onItemsChanged?(DockItemOps.insert(items, [item], at: items.count))
-    }
-    @objc func ctxAddSeparator(_ sender: NSMenuItem) {
-        guard let cell = sender.representedObject as? DockItemCell, let index = cell.modelIndex else { return }
-        onItemsChanged?(DockItemOps.insert(items, [.separator], at: index + 1))
-    }
-    @objc func ctxAddSpacer(_ sender: NSMenuItem) {
-        guard let cell = sender.representedObject as? DockItemCell, let index = cell.modelIndex else { return }
-        onItemsChanged?(DockItemOps.insert(items, [.spacer(points: 24)], at: index + 1))
-    }
-    @objc func ctxRemoveGap(_ sender: NSMenuItem) {
-        guard let cell = sender.representedObject as? DockGapCell else { return }
-        onItemsChanged?(DockItemOps.removeAt(items, cell.modelIndex))
     }
 
     // MARK: Drag & drop
@@ -424,8 +407,12 @@ extension DockContentView {
         if source.view === self, !locked, groupHoldArmed(at: convert(sender.draggingLocation, from: nil), from: source.index) {
             return .move
         }
-        return source.view === self ? .move : (locked ? [] : .copy)
+        // A locked Dock still takes the drop (as a no-op), so the Dock it came from keeps the item.
+        return source.view === self ? .move : .copy
     }
+
+    /// Only real files: a web URL riding along in a mixed drag must not become a fake path.
+    static var fileURLsOnly: [NSPasteboard.ReadingOptionKey: Any] { [.urlReadingFileURLsOnly: true] }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         if let handled = performWindowDrop(sender) { return handled }
@@ -435,8 +422,9 @@ extension DockContentView {
         if performFileActionsDrop(pb, at: drop) { return true }
         if let shelf = dropTarget(at: drop), shelf.item == .widget(.shelf),
            !(pb.types?.contains(Self.internalType) ?? false),
-           let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: Self.fileURLsOnly) as? [URL], !urls.isEmpty {
             shelf.setDropHighlight(false)
+            if pb.string(forType: FolderStackView.shelfLinkType) != nil { return false }   // already parked: dropping back is a no-op
             DockSound.play(.drop)
             DockWidgets.addToShelf(urls)
             return true
@@ -455,10 +443,10 @@ extension DockContentView {
             // A parked Shelf entry: drop the link only, never the original it points to.
             if let link = pb.string(forType: FolderStackView.shelfLinkType), DockWidgets.isShelfLink(link) {
                 DockSound.play(.remove)
-                try? FileManager.default.removeItem(atPath: link)
+                DockWidgets.unpark(URL(fileURLWithPath: link), discardKept: true)   // binned: its .kept copy goes too
                 return true
             }
-            guard let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty else { return false }
+            guard let urls = pb.readObjects(forClasses: [NSURL.self], options: Self.fileURLsOnly) as? [URL], !urls.isEmpty else { return false }
             DockSound.play(.remove)
             // A drive dropped on the Trash is ejected, as in the macOS Dock; everything else is binned.
             let drives = urls.filter(Volumes.isVolumeRoot)
@@ -469,27 +457,28 @@ extension DockContentView {
         }
 
         if !(pb.types?.contains(Self.internalType) ?? false), let app = appCell(at: drop), let appPath = app.item.appPath,
-           let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: Self.fileURLsOnly) as? [URL], !urls.isEmpty {
             app.setDropHighlight(false)
             NSWorkspace.shared.open(urls, withApplicationAt: URL(fileURLWithPath: appPath),
                                     configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
             return true
         }
         if pb.types?.contains(Self.internalType) == true {
-            guard !locked, let (source, from) = dragSource(pb) else { return false }
+            guard let (source, from) = dragSource(pb) else { return false }
             if source === self {
+                guard !locked else { return false }
                 if performGroupDrop(at: drop, from: from) { return true }
                 onItemsChanged?(DockItemOps.reorder(items, from: from, to: target))
             } else {
                 // Into another Dock: a copy, like dragging a file in. The original Dock keeps it.
                 let item = source.items[from]
-                guard !items.contains(item) else { return false }
+                guard !locked, !items.contains(item) else { return true }   // accepted as a no-op: a refusal would remove it from its source
                 DockSound.play(.drop)
                 onItemsChanged?(DockItemOps.insert(items, [item], at: target))
             }
             return true
         }
-        if let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: Self.fileURLsOnly) as? [URL], !urls.isEmpty {
             DockSound.play(.drop)
             onItemsChanged?(itemsAfterDropping(urls, at: drop, index: target))
             return true

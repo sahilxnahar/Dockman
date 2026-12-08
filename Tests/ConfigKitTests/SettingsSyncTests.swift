@@ -124,4 +124,76 @@ final class SettingsSyncTests: XCTestCase {
         let data = try JSONEncoder().encode(env)
         XCTAssertEqual(try JSONDecoder().decode(SyncEnvelope.self, from: data), env)
     }
+
+    func testNewDockArrivesPausedOnAReplaceModeMac() {
+        let known = UUID(), newDock = UUID()
+        var local = Config(docks: [dock(known, display: "LOCAL")])
+        local.global.mode = .replace
+        let remote = Config(docks: [dock(known, display: "REMOTE"), dock(newDock, display: "REMOTE")])
+        let merged = SettingsSync.merge(remote: remote, into: local)
+        XCTAssertFalse(merged.docks[1].enabled)                       // Replace shows one Dock
+        XCTAssertEqual(merged.global.pausedByReplace, [newDock])      // Keep brings it back
+        XCTAssertEqual(SettingsSync.hash(merged), SettingsSync.hash(remote))   // no ping-pong
+        local.global.mode = .addOn
+        XCTAssertTrue(SettingsSync.merge(remote: remote, into: local).docks[1].enabled)
+    }
+
+    func testJoiningReplaceMacTakesTheFolderMirrorAndKeepsProfilesAsSynced() {
+        var ownMirror = dock(UUID(), display: "LOCAL"); ownMirror.mirrorsSystemDock = true
+        var local = Config(docks: [ownMirror])
+        local.global.mode = .replace
+        var theirMirror = dock(UUID(), display: "REMOTE"); theirMirror.mirrorsSystemDock = true
+        var remote = Config(docks: [theirMirror, dock(UUID(), display: "REMOTE")])
+        remote.profiles = [Profile(name: "P", docks: [dock(UUID(), display: "REMOTE")])]
+        let merged = SettingsSync.merge(remote: remote, into: local)
+        XCTAssertTrue(merged.docks[0].enabled)               // this Mac's own mirror is dropped, so this one shows
+        XCTAssertFalse(merged.docks[1].enabled)
+        XCTAssertTrue(merged.profiles[0].docks[0].enabled)    // dormant until switched to
+    }
+
+    func testSavedProfilesKeepTheirOwnOnOff() {
+        let main = UUID(), left = UUID()
+        var leftOff = dock(left, display: "LOCAL"); leftOff.enabled = false
+        let saved = Profile(name: "Full", docks: [dock(main, display: "LOCAL"), dock(left, display: "LOCAL")])
+        var local = Config(docks: [dock(main, display: "LOCAL"), leftOff])
+        local.profiles = [saved]
+        let merged = SettingsSync.merge(remote: SettingsSync.shared(local), into: local)
+        XCTAssertEqual(merged.profiles[0].docks.map(\.enabled), [true, true])   // not the live Left's "off"
+        XCTAssertEqual(merged.docks.map(\.enabled), [true, false])
+        var off = saved; off.docks[1].enabled = false
+        var withOff = Config(docks: []); withOff.profiles = [off]
+        XCTAssertFalse(SettingsSync.shared(withOff).profiles[0].docks[1].enabled)
+    }
+
+    func testAProfileOnlyCopyDoesNotDecideALiveDocksOnOff() {
+        let x = UUID()
+        var local = Config(docks: [dock(UUID(), display: "LOCAL")])
+        local.global.mode = .replace
+        local.profiles = [Profile(name: "P", docks: [dock(x, display: "SAVED")])]   // saved on, in Keep
+        let merged = SettingsSync.merge(remote: Config(docks: [dock(x, display: "REMOTE")]), into: local)
+        XCTAssertFalse(merged.docks[0].enabled)
+        XCTAssertEqual(merged.docks[0].binding.displayUUIDs, ["SAVED"])   // bindings still come from this Mac
+        XCTAssertTrue(merged.global.pausedByReplace.contains(x))
+    }
+
+    func testReplaceMacKeepsItsMirrorWhenTheFolderHasNone() {
+        var own = dock(UUID(), display: "LOCAL"); own.mirrorsSystemDock = true
+        var local = Config(docks: [own])
+        local.global.mode = .replace
+        let remote = Config(docks: [dock(UUID(), display: "REMOTE"), dock(UUID(), display: "REMOTE")])
+        let merged = SettingsSync.merge(remote: remote, into: local)
+        XCTAssertEqual(merged.docks.first?.id, own.id)
+        XCTAssertTrue(merged.docks[0].enabled)
+        XCTAssertEqual(Set(merged.global.pausedByReplace), Set(remote.docks.map(\.id)))
+        XCTAssertEqual(merged.docks.filter(\.enabled).count, 1)
+    }
+
+    func testDwellClickStaysPerMac() {
+        var local = Config(docks: [])
+        var remote = Config(docks: [])
+        remote.global.access.dwellClick = true
+        XCTAssertFalse(SettingsSync.merge(remote: remote, into: local).global.access.dwellClick)
+        local.global.access.dwellClick = true
+        XCTAssertEqual(SettingsSync.hash(local), SettingsSync.hash(Config(docks: [])))
+    }
 }

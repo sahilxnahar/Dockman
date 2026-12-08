@@ -25,7 +25,9 @@ extension DockContentView {
                                         emptyText: "Drop files here to park them")
             stack.protectsOriginals = true
             stack.onDraggedOut = { [weak self] link in
-                try? FileManager.default.removeItem(at: link)   // un-park: removes the link only
+                // Un-park removes the link only, never a real file someone put in the Shelf folder.
+                // unpark checks isShelfLink; the dragged copy may still need its .kept original.
+                DockWidgets.unpark(link, discardKept: false)
                 self?.folderPopover?.performClose(nil)
             }
             showStack(stack, from: cell)
@@ -117,8 +119,32 @@ extension DockContentView {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
+    /// Bumped by every popover request; shared across Docks (extensions can't add stored instance vars).
+    private static var popoverRequest = 0
+
     func showFolderPopover(path: String, style: FolderStyle, from cell: NSView) {
-        showStack(FolderStackView(path: path, style: style, edge: edge), from: cell)
+        let edge = edge
+        Self.popoverRequest &+= 1
+        let request = Self.popoverRequest
+        folderLoad = request
+        // A dead mount must not pin an auto-hiding Dock open for good.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in if self?.folderLoad == request { self?.folderLoad = nil } }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak cell] in
+            let urls = FolderContents.entries(at: path, limit: 60, sort: style.sort)   // can stall on a dead network mount
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let pending = self.folderLoad == request
+                if pending { self.folderLoad = nil }
+                guard request == Self.popoverRequest else { return }   // a newer popover won
+                guard pending || (self.window?.alphaValue ?? 0) > 0 else { return }   // the hold ran out and the Dock hid: don't steal focus
+                // configure() rebuilds every cell, so re-find this folder's live icon if ours was replaced.
+                let live = cell.flatMap { $0.window != nil ? $0 : nil } ?? self.allCells.lazy.compactMap { $0 as? DockItemCell }.first {
+                    if case .folder(let p, _, _) = $0.item { return p == path } else { return false }
+                }
+                guard let anchor = live else { NSSound.beep(); return }   // the folder left the Dock meanwhile
+                self.showStack(FolderStackView(urls: urls, style: style, edge: edge), from: anchor)
+            }
+        }
     }
 
     func showStack(_ content: FolderStackView, from cell: NSView) {
@@ -131,6 +157,8 @@ extension DockContentView {
 
     /// Any popover anchored to a Dock cell, opening toward the screen on every edge.
     func showPopover(_ content: NSView, from cell: NSView) {
+        Self.popoverRequest &+= 1   // any newer popover makes a pending folder load stale
+        folderLoad = nil
         folderPopover?.performClose(nil)
         let popover = NSPopover()
         popover.behavior = .transient

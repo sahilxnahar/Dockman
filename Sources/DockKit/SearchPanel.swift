@@ -136,7 +136,11 @@ public final class SearchPanel: NSObject, NSSearchFieldDelegate {
 
     private func launch(_ index: Int) {
         guard let url = results[safe: index] else { NSSound.beep(); return }
-        close()
+        close()   // before the alert, so the panel doesn't hide it
+        if SyncedFiles.needsConfirmation(url.path) {   // runnable file that came from another Mac's synced settings
+            guard DockContentView.confirmOpen(url.path) else { return }
+            SyncedFiles.trust(url.path)
+        }
         NSWorkspace.shared.open(url)
     }
 

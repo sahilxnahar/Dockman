@@ -56,7 +56,8 @@ public enum MacDockPrefs {
         let writes = restore.map { "/usr/bin/defaults " + $0.map(quote).joined(separator: " ") }
         return (["while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 2; done",
                  "[ \"$(/usr/bin/defaults read com.apple.dock autohide-delay 2>/dev/null)\" = \"\(Int(hiddenDelay))\" ] || exit 0",
-                 "/usr/bin/pgrep -x dockman >/dev/null && exit 0"]
+                 // Any dockman by process name (other path, translocated, extra args) counts, except a --selftest run.
+                 "for p in $(/usr/bin/pgrep -x dockman); do /bin/ps -o args= -p $p | /usr/bin/grep -q -- --selftest || exit 0; done"]
                 + writes + ["/usr/bin/killall Dock"]).joined(separator: "\n")
     }
 

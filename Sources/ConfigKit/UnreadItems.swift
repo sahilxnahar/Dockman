@@ -37,7 +37,10 @@ struct LossyItem: Decodable {
     let item: DockItem?
     let raw: JSONValue?
     init(from decoder: Decoder) throws {
-        item = try? DockItem(from: decoder)
+        var decoded = try? DockItem(from: decoder)
+        // Spacer width comes from disk, sync or import: bound it like the Appearance sizes.
+        if case .spacer(let p)? = decoded { decoded = .spacer(points: Appearance.clamp(p, 1, 400)) }
+        item = decoded
         raw = item == nil ? try? JSONValue(from: decoder) : nil
     }
 }

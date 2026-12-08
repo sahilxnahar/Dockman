@@ -117,7 +117,13 @@ public enum MacDockExtras {
 
     /// Bring a minimised window back, in front, like clicking it in the macOS Dock.
     public static func restore(_ window: MinimizedWindow) {
-        AXUIElementSetAttributeValue(window.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        var pid: pid_t = 0
+        AXUIElementGetPid(window.element, &pid)
+        // A click always tries (the 1 s cap bounds a hung app), so a recovered app isn't ignored for the whole rest.
+        AXUIElementSetMessagingTimeout(window.element, 1.0)
+        let result = AXUIElementSetAttributeValue(window.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        AXBackoff.shared.record(pid, timedOut: result == .cannotComplete)
+        guard result != .cannotComplete else { return }
         AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
         NSWorkspace.shared.runningApplications.first { $0.bundleURL?.path == window.appPath }?.activate()
         minimized.removeAll { $0 == window }

@@ -75,8 +75,9 @@ final class EdgeTrayView: NSVisualEffectView {
         let items = DockWidgets.shelfItems(in: shelfDirectory)
         for item in items {
             let row = TrayItemView(link: item.link, original: item.original)
-            row.onRemove = { [weak self] in self?.remove(item.link) }
-            row.onDraggedOut = { [weak self] in self?.remove(item.link) }   // un-park, like the Shelf widget
+            row.onRemove = { [weak self] in self?.remove(item.link, discardKept: true) }
+            // Un-park, like the Shelf widget; the receiver may still read the kept copy, so Clear disposes of it.
+            row.onDraggedOut = { [weak self] in self?.remove(item.link, discardKept: false) }
             list.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
         }
@@ -89,9 +90,8 @@ final class EdgeTrayView: NSVisualEffectView {
             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)])
     }
 
-    private func remove(_ link: URL) {
-        guard DockWidgets.isShelfLink(link.path, in: shelfDirectory) else { return }
-        try? FileManager.default.removeItem(at: link)   // the link only
+    private func remove(_ link: URL, discardKept: Bool) {
+        DockWidgets.unpark(link, in: shelfDirectory, discardKept: discardKept)
         reload()
         onPointerChange?()
     }

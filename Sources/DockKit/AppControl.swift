@@ -13,6 +13,11 @@ public enum AppControl {
         AXUIElementSetMessagingTimeout(el, 1.0)          // a hung app must not freeze the Dock
         return el
     }
+    /// `v` as an Accessibility element, or nil when an app returned something else.
+    static func axElement(_ v: AnyObject) -> AXUIElement? {
+        CFGetTypeID(v) == AXUIElementGetTypeID() ? (v as! AXUIElement) : nil
+    }
+
     static func value(_ el: AXUIElement, _ attr: String) -> AnyObject? {
         var pid: pid_t = 0
         AXUIElementGetPid(el, &pid)
@@ -35,8 +40,8 @@ public enum AppControl {
 
     /// Top-level menus of `app` (File, Edit, …), skipping the Apple menu.
     static func topMenus(of app: NSRunningApplication) -> [(title: String, element: AXUIElement)] {
-        guard AXIsProcessTrusted(), let bar = value(element(for: app), kAXMenuBarAttribute) else { return [] }
-        return children(bar as! AXUIElement).dropFirst().compactMap { item in
+        guard AXIsProcessTrusted(), let bar = value(element(for: app), kAXMenuBarAttribute).flatMap(axElement) else { return [] }
+        return children(bar).dropFirst().compactMap { item in
             title(item).map { ($0, item) }
         }
     }
@@ -137,8 +142,8 @@ public enum AppControl {
         }
 
         @objc private func run(_ sender: NSMenuItem) {
-            guard let el = sender.representedObject else { return }
-            AppControl.press(el as! AXUIElement, in: app)
+            guard let el = (sender.representedObject as AnyObject?).flatMap(AppControl.axElement) else { return }
+            AppControl.press(el, in: app)
         }
         @objc private func pin(_ sender: NSMenuItem) {
             if let path = sender.representedObject as? [String] { onPin(path) }

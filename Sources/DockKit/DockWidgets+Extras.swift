@@ -75,6 +75,10 @@ extension DockWidgets {
     static let eventStore = EKEventStore()
     private static var calendarObserver: NSObjectProtocol?
     private static var calendarAccess: Bool?
+    private static var nextEvent: (start: Date, end: Date, line: String)?
+    private static var nextFetchedAt = Date.distantPast
+    private static let calendarQueue = DispatchQueue(label: "Dockman.DockWidgets.calendar", qos: .utility)
+    private static let calendarStore = EKEventStore()   // its own store, used only on `calendarQueue`
 
     /// Ask once for Calendar access (macOS shows its own prompt), then redraw on changes.
     static func startCalendar() {
@@ -83,25 +87,52 @@ extension DockWidgets {
         eventStore.requestFullAccessToEvents { granted, _ in
             DispatchQueue.main.async {
                 calendarAccess = granted
+                if granted { calendarQueue.async { calendarStore.reset() } }   // made before the grant; serial, so it runs before the refetch
                 NotificationCenter.default.post(name: changed, object: WidgetKind.calendar)
+                refreshNextEvent()
             }
         }
-        calendarObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: eventStore, queue: .main) { _ in
-            NotificationCenter.default.post(name: changed, object: WidgetKind.calendar)
+        calendarObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: calendarStore, queue: .main) { _ in   // the store we fetch from, so it has the change
+            refreshNextEvent()
         }
         startUpdates(for: .clock)        // minute tick keeps "in 25m" current
     }
 
-    /// Timed events from now until the end of tomorrow, soonest first.
-    static func upcomingEvents(limit: Int = 8) -> [EKEvent] {
-        guard calendarAccess == true else { return [] }
+    /// Timed events from now until the end of tomorrow, soonest first, fetched off the main thread.
+    /// `done` runs on main with each event's display line and location.
+    static func upcomingEvents(limit: Int = 8, done: @escaping ([(line: String, location: String?)]) -> Void) {
+        guard calendarAccess == true else { return done([]) }
+        calendarQueue.async {
+            let rows = fetchEvents(calendarStore, limit: limit).map { (line: eventLine($0), location: $0.location) }
+            DispatchQueue.main.async { done(rows) }
+        }
+    }
+
+    private static func fetchEvents(_ store: EKEventStore, limit: Int) -> [EKEvent] {
         let now = Date()
         let end = Calendar.current.date(byAdding: .day, value: 2, to: Calendar.current.startOfDay(for: now)) ?? now
-        let predicate = eventStore.predicateForEvents(withStart: now.addingTimeInterval(-60 * 60), end: end, calendars: nil)
-        return eventStore.events(matching: predicate)
+        let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-60 * 60), end: end, calendars: nil)
+        return store.events(matching: predicate)
             .filter { !$0.isAllDay && $0.endDate > now }
             .sorted { $0.startDate < $1.startDate }
             .prefix(limit).map { $0 }
+    }
+
+    /// Refetch the next event on a utility queue, then redraw. The tile never calls EventKit on the main thread.
+    static func refreshNextEvent() {
+        guard calendarAccess == true else { return }   // read on main, before the hop
+        nextFetchedAt = Date()
+        calendarQueue.async {
+            let v = fetchEvents(calendarStore, limit: 1).first.map { (start: $0.startDate as Date, end: $0.endDate as Date, line: eventLine($0)) }
+            DispatchQueue.main.async { nextEvent = v; NotificationCenter.default.post(name: changed, object: WidgetKind.calendar) }
+        }
+    }
+
+    private static func cachedNextEvent(now: Date = Date()) -> (start: Date, end: Date, line: String)? {
+        // The minute tick refetches; so does an ended event, since a skipped tick would show "Free" over a back-to-back meeting.
+        if now.timeIntervalSince(nextFetchedAt) >= 60 || nextEvent.map({ $0.end <= now }) == true { refreshNextEvent() }
+        guard let n = nextEvent, n.end > now else { return nil }
+        return n
     }
 
     static func eventLine(_ e: EKEvent) -> String {
@@ -112,8 +143,8 @@ extension DockWidgets {
 
     static func calendarTile(size: CGFloat) -> NSImage {
         guard calendarAccess == true else { return tileImage(size: size, top: "CALENDAR", main: "—") }
-        guard let next = upcomingEvents(limit: 1).first else { return tileImage(size: size, top: "NEXT", main: "Free") }
-        let minutes = Int(next.startDate.timeIntervalSinceNow / 60)
+        guard let next = cachedNextEvent() else { return tileImage(size: size, top: "NEXT", main: "Free") }
+        let minutes = Int(next.start.timeIntervalSinceNow / 60)
         let main: String
         if minutes <= 0 { main = "Now" }
         else if minutes < 60 { main = "\(minutes)m" }
@@ -124,8 +155,8 @@ extension DockWidgets {
 
     static func calendarAccessibilityText() -> String {
         guard calendarAccess == true else { return "Next event. Calendar access not granted." }
-        guard let next = upcomingEvents(limit: 1).first else { return "Next event: nothing scheduled" }
-        return "Next event: " + eventLine(next)
+        guard let next = cachedNextEvent() else { return "Next event: nothing scheduled" }
+        return "Next event: " + next.line
     }
 }
 

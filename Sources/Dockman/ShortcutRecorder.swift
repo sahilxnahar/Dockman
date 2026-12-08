@@ -51,6 +51,10 @@ struct ShortcutRecorder: View {
             if case .app(let path) = target { AppLabel(path: path) } else { Text(title) }
         }
         .onDisappear(perform: stop)
+        // Closing the window may not fire onDisappear; stop so the key monitor and paused hotkeys don't linger.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if recording, (note.object as? NSWindow)?.identifier == SettingsWindowController.identifier { stop() }
+        }
     }
 
     private var defaultShortcut: KeyShortcut? {

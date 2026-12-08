@@ -15,6 +15,9 @@ public struct KeyShortcut: Codable, Equatable, Hashable, Sendable {
         self.keyCode = keyCode; self.modifiers = modifiers; self.key = key
     }
 
+    /// Fits the UInt32 Carbon wants; a synced or hand-edited file can hold anything.
+    var isValid: Bool { (0...0xFFFF).contains(keyCode) && (0...0xFFFF).contains(modifiers) }
+
     /// "⌃⌥Space", in the order macOS menus use.
     public var display: String {
         [(Self.control, "⌃"), (Self.option, "⌥"), (Self.shift, "⇧"), (Self.command, "⌘")]
@@ -112,17 +115,17 @@ public struct ShortcutPrefs: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         func read(_ key: CodingKeys, _ fallback: KeyShortcut?) -> KeyShortcut? {
             guard c.contains(key) else { return fallback }
-            return (try? c.decodeIfPresent(KeyShortcut.self, forKey: key)) ?? nil
+            return (try? c.decodeIfPresent(KeyShortcut.self, forKey: key))?.flatMap { $0.isValid ? $0 : nil }
         }
         search = read(.search, Self.defaultSearch)
         focus = read(.focus, Self.defaultFocus)
         switcher = read(.switcher, Self.defaultSwitcher)
         radialMenu = read(.radialMenu, nil)
         openItems = (try? c.decodeIfPresent(Bool.self, forKey: .openItems)) ?? false
-        appShortcuts = (try? c.decodeIfPresent([String: KeyShortcut].self, forKey: .appShortcuts)) ?? [:]
-        // Stored as {"rightCommand": "search"}; unknown keys or actions (newer builds) are dropped.
+        appShortcuts = ((try? c.decodeIfPresent([String: KeyShortcut].self, forKey: .appShortcuts)) ?? [:]).filter { $0.value.isValid }
+        // Stored as {"rightCommand": "search"}; unknown keys or actions (newer builds) are dropped; sorted so a repeated action decodes the same every launch.
         let raw = (try? c.decodeIfPresent([String: String].self, forKey: .modifierTaps)) ?? [:]
-        for (k, v) in raw { if let key = ModifierTap(rawValue: k), let action = TapAction(rawValue: v) { setTap(key, for: action) } }
+        for (k, v) in raw.sorted(by: { $0.key < $1.key }) { if let key = ModifierTap(rawValue: k), let action = TapAction(rawValue: v) { setTap(key, for: action) } }
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)

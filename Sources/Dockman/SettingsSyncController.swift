@@ -1,6 +1,8 @@
 import AppKit
 import Combine
 import ConfigKit
+import DockKit
+import IOKit
 
 /// Syncs the shared settings through a folder the user picks (iCloud Drive, Dropbox, …):
 /// writes `Dockman-settings.json` 2 s after a local change and applies newer copies from other Macs.
@@ -23,12 +25,22 @@ final class SettingsSyncController: ObservableObject {
     private lazy var device = Host.current().localizedName ?? "Mac"
     /// Per-install ID: names can repeat across Macs, this can't.
     private lazy var deviceID: String = {
-        let key = "settingsSyncDeviceID", d = UserDefaults.standard
-        if let id = d.string(forKey: key) { return id }
+        let key = "settingsSyncDeviceID", hwKey = "settingsSyncDeviceHW", d = UserDefaults.standard
+        // A migrated or restored home folder brings these prefs to another Mac: re-mint the ID there.
+        let hw = Self.hardwareUUID
+        if let id = d.string(forKey: key), d.string(forKey: hwKey) == hw { return id }
         let id = UUID().uuidString
-        d.set(id, forKey: key)
+        d.set(id, forKey: key); d.set(hw, forKey: hwKey)
         return id
     }()
+
+    /// This Mac's hardware UUID; stays in local defaults, never goes into the shared folder.
+    private static var hardwareUUID: String {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        defer { IOObjectRelease(service) }
+        return IORegistryEntryCreateCFProperty(service, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String ?? ""
+    }
 
     private var backupDir: URL? {
         controller?.store.directory.appendingPathComponent("Sync Backups", isDirectory: true)
@@ -37,7 +49,7 @@ final class SettingsSyncController: ObservableObject {
     /// Call after launch-time config changes, so they aren't mistaken for user edits.
     func start(controller: DockmanController) {
         self.controller = controller
-        let attrs = try? FileManager.default.attributesOfItem(atPath: controller.store.fileURL.path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: controller.store.fileURL.resolvingSymlinksInPath().path)   // the target's mtime, not a symlink's
         localModified = attrs?[.modificationDate] as? Date ?? .distantPast
         localHash = SettingsSync.hash(controller.config)
         changes = controller.$config.dropFirst().sink { [weak self] config in
@@ -117,7 +129,8 @@ final class SettingsSyncController: ObservableObject {
         Date().timeIntervalSince(lastEdit) < 2 || NSEvent.pressedMouseButtons != 0
     }
 
-    func syncNow() {
+    /// `keepingBackup: false` (Restore) skips backing up the folder copy, so a second Restore doesn't flip back.
+    func syncNow(keepingBackup: Bool = true) {
         guard prefs.enabled, let folder = prefs.folderURL, let controller else { return }
         let fm = FileManager.default
         let file = folder.appendingPathComponent(SettingsSync.fileName)
@@ -126,6 +139,20 @@ final class SettingsSyncController: ObservableObject {
             // iCloud hasn't downloaded it yet; the folder watcher retries once it lands.
             try? fm.startDownloadingUbiquitousItem(at: file)
             return finish("Waiting for iCloud to download the settings…", synced: false)
+        }
+        let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey])
+        if values?.ubiquitousItemDownloadingStatus == .notDownloaded {   // only dataless files block a read
+            // Dataless iCloud file (macOS 14+): reading it would download on the main thread.
+            try? fm.startDownloadingUbiquitousItem(at: file)
+            return finish("Waiting for iCloud to download the settings…", synced: false)
+        }
+        // Resource values don't follow links: a symlink or named pipe is refused unopened.
+        if let values, values.isRegularFile != true {
+            return finish("\(SettingsSync.fileName) isn't a regular file; it was left unchanged.", synced: false)
+        }
+        // Oversized or unreadable is not "missing": leave it alone rather than overwrite it.
+        if fm.fileExists(atPath: file.path), (values?.fileSize ?? .max) > Self.maxFileSize {
+            return finish("\(SettingsSync.fileName) is too large or unreadable; it was left unchanged.", synced: false)
         }
         var remote: SyncEnvelope?
         if let data = try? Data(contentsOf: file) {
@@ -144,7 +171,7 @@ final class SettingsSyncController: ObservableObject {
             prefs.lastHash = localHash
             finish("Up to date", synced: true)
         case .write:
-            if fm.fileExists(atPath: file.path) { keepBackup { try fm.copyItem(at: file, to: $0) } }
+            if keepingBackup, fm.fileExists(atPath: file.path) { keepBackup { try fm.copyItem(at: file, to: $0) } }
             let meta = SyncEnvelope.Meta(deviceID: deviceID, deviceName: device,
                                          modified: localModified == .distantPast ? Date() : localModified)
             do {
@@ -177,6 +204,8 @@ final class SettingsSyncController: ObservableObject {
         let local = controller.config
         let meta = SyncEnvelope.Meta(deviceID: deviceID, deviceName: device, modified: localModified)
         keepBackup { try JSONEncoder.sync.encode(SyncEnvelope(meta: meta, config: local)).write(to: $0, options: .atomic) }
+        let items = { (c: Config) in (c.docks + c.profiles.flatMap(\.docks)).flatMap(\.items) }
+        SyncedFiles.markNew(incoming: items(config), local: items(local))   // backups may hold another Mac's folder copy
         applying = true
         controller.recordUndo()
         controller.config = SettingsSync.merge(remote: config, into: local)
@@ -185,6 +214,9 @@ final class SettingsSyncController: ObservableObject {
         applying = false
         localHash = SettingsSync.hash(controller.config)
     }
+
+    /// A settings file is a few kilobytes; anything far bigger is not ours (or is broken).
+    static let maxFileSize = 5 << 20
 
     var hasBackup: Bool { newestBackup != nil }
 
@@ -201,10 +233,11 @@ final class SettingsSyncController: ObservableObject {
               let envelope = try? JSONDecoder.sync.decode(SyncEnvelope.self, from: data) else {
             return finish("No previous settings to restore.", synced: false)
         }
+        // What it replaces becomes the newest backup, so a second Restore puts it back; nothing is lost.
         apply(envelope.config)
         localModified = Date()
         finish("Restored previous settings", synced: false)
-        syncNow()
+        syncNow(keepingBackup: false)
     }
 
     private func finish(_ status: String, synced: Bool) {

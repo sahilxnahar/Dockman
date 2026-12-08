@@ -24,6 +24,25 @@ public enum RadialMath {
         if fromTop < 0 { fromTop += 360 }
         return Int((fromTop + step / 2) / step) % count
     }
+
+    /// `point` moved inside `screen` far enough that a ring panel of `side` fits wholly on it.
+    public static func clampedCenter(_ point: CGPoint, side: CGFloat, screen: NSRect) -> CGPoint {
+        guard screen.width >= side, screen.height >= side else { return point }   // screen smaller than the ring
+        let f = screen.insetBy(dx: side / 2, dy: side / 2)
+        return CGPoint(x: min(max(point.x, f.minX), f.maxX), y: min(max(point.y, f.minY), f.maxY))
+    }
+
+    /// The slot whose icon is nearest `pointer` (relative to the ring centre), or nil until the pointer
+    /// has left the dead zone around both the centre and `start`, where it was when the ring opened.
+    /// With `start` at the centre this is the same as `slot(for:)`: every icon is `radius` from the centre.
+    public static func nearestSlot(to pointer: CGPoint, start: CGPoint = .zero, count: Int,
+                                   radius: CGFloat = radius, deadZone: CGFloat = deadZone) -> Int? {
+        guard count > 0, hypot(pointer.x, pointer.y) > deadZone,
+              hypot(pointer.x - start.x, pointer.y - start.y) > deadZone else { return nil }
+        let slots = slotOffsets(count: count, radius: radius)
+        return slots.indices.min { hypot(slots[$0].x - pointer.x, slots[$0].y - pointer.y)
+                                 < hypot(slots[$1].x - pointer.x, slots[$1].y - pointer.y) }
+    }
 }
 
 /// A ring of up to 8 apps around the pointer, in a transparent non-activating panel. Point toward
@@ -36,6 +55,7 @@ public final class RadialMenu {
     private var monitors: [Any] = []
     private var launch: ((String) -> Void)?
     private var holdModifiers: NSEvent.ModifierFlags = []
+    private var start = CGPoint.zero   // the pointer when the ring opened, relative to its centre
 
     public var isOpen: Bool { panel != nil }
 
@@ -60,7 +80,12 @@ public final class RadialMenu {
 
         let side = (RadialMath.radius + RadialMenuView.iconSide) * 2
         let mouse = NSEvent.mouseLocation
-        let p = NSPanel(contentRect: NSRect(x: mouse.x - side / 2, y: mouse.y - side / 2, width: side, height: side),
+        // An edge Dock puts the pointer near the screen edge; keep every slot on screen.
+        let screen = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.frame
+        let c = screen.map { RadialMath.clampedCenter(mouse, side: side, screen: $0) } ?? mouse
+        // Clamped, the pointer starts off-centre: nothing highlights until it moves (see nearestSlot).
+        start = CGPoint(x: mouse.x - c.x, y: mouse.y - c.y)
+        let p = NSPanel(contentRect: NSRect(x: c.x - side / 2, y: c.y - side / 2, width: side, height: side),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -102,7 +127,8 @@ public final class RadialMenu {
     private func pointerMoved() {
         guard let panel, let view else { return }
         let m = NSEvent.mouseLocation
-        view.highlight(RadialMath.slot(for: CGPoint(x: m.x - panel.frame.midX, y: m.y - panel.frame.midY), count: view.apps.count))
+        view.highlight(RadialMath.nearestSlot(to: CGPoint(x: m.x - panel.frame.midX, y: m.y - panel.frame.midY),
+                                              start: start, count: view.apps.count))
     }
 
     private func installMonitors() {

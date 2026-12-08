@@ -9,6 +9,7 @@ struct AppearanceSettingsSections: View {
     @ObservedObject var controller: DockmanController
     let dockID: UUID
     let dock: DockModel
+    @State private var previewImage: NSImage?  // decoded once per path, not on every re-render
 
     private let tints: [(String, String?)] = [
         ("Default", nil), ("Blue", "#0A84FF"), ("Purple", "#BF5AF2"),
@@ -165,6 +166,7 @@ struct AppearanceSettingsSections: View {
                     Button("Choose Image…") { chooseImage() }
                         .accessibilityHint("Pick a picture to fill the Dock's background")
                 }
+                .task(id: appearance.imagePath) { previewImage = appearance.imagePath.flatMap { NSImage(contentsOfFile: $0) } }
             }
         } header: {
             Text("Background")
@@ -175,7 +177,7 @@ struct AppearanceSettingsSections: View {
     }
 
     @ViewBuilder private var imagePreview: some View {
-        if appearance.resolvedFill() != nil, let path = appearance.imagePath, let image = NSImage(contentsOfFile: path) {
+        if appearance.resolvedFill() != nil, let path = appearance.imagePath, let image = previewImage {
             Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
                 .frame(width: 96, height: 32).clipShape(RoundedRectangle(cornerRadius: 6))
                 .accessibilityLabel("Background image: \((path as NSString).lastPathComponent)")

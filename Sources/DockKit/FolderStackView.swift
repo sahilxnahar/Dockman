@@ -170,8 +170,9 @@ private final class StackEntryButton: NSButton, NSDraggingSource {
         guard let window, let path = identifier?.rawValue,
               let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) else { return }
         guard next.type == .leftMouseDragged else { sendAction(action, to: target); return }
-        // Links (shelf entries) drag their original file.
-        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        // Links (shelf entries) drag their original file; anywhere else a symlink drags as itself.
+        let raw = URL(fileURLWithPath: path)
+        let url = protectsOriginal() ? raw.resolvingSymlinksInPath() : raw
         let writer: NSPasteboardWriting
         if protectsOriginal() {
             let pbItem = NSPasteboardItem()

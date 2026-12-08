@@ -33,7 +33,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let currentSpace = controller.monitor.topology.displays.first?.currentSpace?.id ?? 0
+        let currentSpace = controller.activeManagedDisplay()?.currentSpace?.id ?? 0
         let header = NSMenuItem(title: "Current desktop: Space \(currentSpace)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)

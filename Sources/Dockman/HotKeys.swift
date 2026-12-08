@@ -37,8 +37,8 @@ final class HotKeys {
         for (n, entry) in all.enumerated() {
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: OSType(0x444B_4D4E), id: UInt32(n + 1))   // 'DKMN'
-            if RegisterEventHotKey(UInt32(entry.code), UInt32(entry.modifiers), id,
-                                   GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+            if let code = UInt32(exactly: entry.code), let mods = UInt32(exactly: entry.modifiers),
+               RegisterEventHotKey(code, mods, id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
                 refs.append(ref)
                 actions[UInt32(n + 1)] = entry.action
             } else if n >= firstCustom {
@@ -55,7 +55,8 @@ final class HotKeys {
         installHandlerIfNeeded()
         var ref: EventHotKeyRef?
         let id = EventHotKeyID(signature: OSType(0x444B_4D4E), id: Self.transientID)
-        if RegisterEventHotKey(UInt32(code), UInt32(modifiers), id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+        guard let code = UInt32(exactly: code), let mods = UInt32(exactly: modifiers) else { return }
+        if RegisterEventHotKey(code, mods, id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
             transient = (ref, action)
         }
     }

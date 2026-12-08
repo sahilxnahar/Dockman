@@ -32,8 +32,12 @@ public final class MonitorSpacePicker: NSView {
     private var dockName = ""
     private var topology = SpacesTopology(displays: [], spansDisplays: false)
     private var monitors: [MonitorInfo] = []
-    private var activeSpaceID: UInt64?
     private var dhssOff: Bool { topology.spansDisplays }
+    /// The current Space of the master display (the one whose desktops are listed).
+    private var masterCurrentSpaceID: UInt64? {
+        if dhssOff { return topology.displays.first?.currentSpace?.id }
+        return topology.displays.first { $0.displayIdentifier == selectedMonitors.first }?.currentSpace?.id
+    }
 
     // Selection state
     private var selectedMonitors: Set<String> = []
@@ -63,11 +67,10 @@ public final class MonitorSpacePicker: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     public func configure(dockName: String, topology: SpacesTopology, monitors: [MonitorInfo],
-                          currentBinding: Binding, activeSpaceID: UInt64?) {
+                          currentBinding: Binding, activeSpaceID _: UInt64?) {   // per-display current Space is read from topology
         self.dockName = dockName
         self.topology = topology
         self.monitors = monitors
-        self.activeSpaceID = activeSpaceID
 
         // Seed selection from the current binding.
         allDesktops = currentBinding.mode == .allSpaces
@@ -80,9 +83,14 @@ public final class MonitorSpacePicker: NSView {
             map.multiSelect = true
         } else {
             map.multiSelect = false
-            // DHSS-on: collapse to a single master monitor.
-            if let first = selectedMonitors.first { selectedMonitors = [first] }
-            else if let main = monitors.first(where: { $0.isMain })?.uuid { selectedMonitors = [main] }
+            // DHSS-on: collapse to a single master monitor (deterministic, not Set.first).
+            let known = Set(monitors.map(\.uuid))
+            let refDisplay = currentBinding.spaces.first?.displayUUID.flatMap { known.contains($0) ? $0 : nil }
+            let seed = refDisplay
+                ?? currentBinding.displayUUIDs.first { known.contains($0) }
+                ?? monitors.first(where: { $0.isMain })?.uuid
+                ?? monitors.first?.uuid
+            selectedMonitors = seed.map { [$0] } ?? []
         }
         // Seed selected desktop.
         let masterUUID = dhssOff ? nil : selectedMonitors.first
@@ -90,7 +98,7 @@ public final class MonitorSpacePicker: NSView {
         if let refID = currentBinding.spaces.first?.spaceID, spaces.contains(where: { $0.id == refID }) {
             selectedSpaceID = refID
         } else {
-            selectedSpaceID = activeSpaceID ?? spaces.first?.id
+            selectedSpaceID = spaces.first { $0.id == masterCurrentSpaceID }?.id ?? spaces.first?.id
         }
         rebuild()
     }
@@ -206,7 +214,7 @@ public final class MonitorSpacePicker: NSView {
         let masterUUID = dhssOff ? nil : selectedMonitors.first
         let spaces = DockTargeting.userSpaces(topology: topology, monitorUUID: masterUUID)
         for (index, space) in spaces.enumerated() {
-            let isCurrent = space.id == activeSpaceID
+            let isCurrent = space.id == masterCurrentSpaceID
             let title = "\(index + 1)" + (isCurrent ? "•" : "")
             let tile = NSButton(title: title, target: self, action: #selector(spaceTapped(_:)))
             tile.bezelStyle = .smallSquare
@@ -251,7 +259,7 @@ public final class MonitorSpacePicker: NSView {
             // Master changed → its desktop list changed; reseed selected desktop.
             let spaces = DockTargeting.userSpaces(topology: topology, monitorUUID: uuid)
             if !spaces.contains(where: { $0.id == selectedSpaceID }) {
-                selectedSpaceID = spaces.first(where: { $0.id == activeSpaceID })?.id ?? spaces.first?.id
+                selectedSpaceID = spaces.first(where: { $0.id == masterCurrentSpaceID })?.id ?? spaces.first?.id
             }
         }
         rebuild()
@@ -276,9 +284,14 @@ public final class MonitorSpacePicker: NSView {
         commit()
     }
 
-    @objc private func pinHere() {
+    @objc func pinHere() {
+        let master = dhssOff ? nil : selectedMonitors.first
+        // A full-screen or other display's Space would commit as .allSpaces, the opposite of "pin".
+        guard let id = masterCurrentSpaceID,
+              DockTargeting.userSpaces(topology: topology, monitorUUID: master).contains(where: { $0.id == id })
+        else { NSSound.beep(); return }
         allDesktops = false
-        if let id = activeSpaceID { selectedSpaceID = id }
+        selectedSpaceID = id
         rebuild()
         commit()
     }

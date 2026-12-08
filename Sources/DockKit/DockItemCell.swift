@@ -479,8 +479,10 @@ public final class DockItemCell: NSView {
                 ?? NSImage(systemSymbolName: "bolt.circle.fill", accessibilityDescription: nil)!
         case .widget(.trash):
             let trash = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
-            let full = trash.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }
-                .map { !$0.filter { $0 != ".DS_Store" }.isEmpty } ?? false
+            // Stops at the first entry: a huge Trash must not be listed on every redraw.
+            let full = trash.flatMap { FileManager.default.enumerator(at: $0, includingPropertiesForKeys: nil,
+                    options: [.skipsSubdirectoryDescendants, .skipsPackageDescendants]) }?
+                .contains { ($0 as? URL)?.lastPathComponent != ".DS_Store" } ?? false
             image = NSImage(named: full ? NSImage.trashFullName : NSImage.trashEmptyName)
                 ?? NSImage(systemSymbolName: "trash", accessibilityDescription: "Trash")!
         case .widget(let kind):

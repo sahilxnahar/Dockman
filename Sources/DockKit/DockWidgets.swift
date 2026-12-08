@@ -16,6 +16,14 @@ public enum DockWidgets {
 
     private static var minuteTimer: Timer?
     private static var powerSource: CFRunLoopSource?
+    private final class Weak { weak var value: AnyObject?; init(_ v: AnyObject) { value = v } }
+    /// Observer tokens per kind; a cell's token dies with the cell, so an empty list means no widget is shown.
+    private static var cells: [WidgetKind: [Weak]] = [:]
+
+    /// True while any of `kinds` still has a live observer (dead ones are pruned).
+    private static func live(_ kinds: [WidgetKind]) -> Bool {
+        kinds.contains { k in cells[k]?.removeAll { $0.value == nil }; return !(cells[k]?.isEmpty ?? true) }
+    }
 
     /// Start the shared minute tick / power notifications (idempotent).
     static func startUpdates(for kind: WidgetKind) {
@@ -24,6 +32,7 @@ public enum DockWidgets {
             // Fire on the next minute boundary, then every 60 s.
             let next = ceil(Date().timeIntervalSinceReferenceDate / 60) * 60
             let timer = Timer(fire: Date(timeIntervalSinceReferenceDate: next + 0.05), interval: 60, repeats: true) { _ in
+                guard live([.clock, .calendar]) else { minuteTimer?.invalidate(); minuteTimer = nil; return }   // widget removed
                 NotificationCenter.default.post(name: changed, object: WidgetKind.clock)
                 NotificationCenter.default.post(name: changed, object: WidgetKind.calendar)
             }
@@ -32,6 +41,11 @@ public enum DockWidgets {
             minuteTimer = timer
         case .battery where powerSource == nil:
             guard let source = IOPSNotificationCreateRunLoopSource({ _ in
+                guard DockWidgets.live([.battery]) else {   // widget removed; C callback, so no implicit self
+                    if let s = DockWidgets.powerSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .defaultMode) }
+                    DockWidgets.powerSource = nil
+                    return
+                }
                 NotificationCenter.default.post(name: DockWidgets.changed, object: WidgetKind.battery)
             }, nil)?.takeRetainedValue() else { return }
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
@@ -39,7 +53,7 @@ public enum DockWidgets {
         case .clipboard:
             startClipboardWatch()
         case .calendar:
-            startCalendar()
+            startCalendar(); startUpdates(for: .clock)   // restarts the tick if it stopped meanwhile
         case .desktops:
             DesktopSwitcher.startWatching()
         default:
@@ -50,9 +64,12 @@ public enum DockWidgets {
     /// Run `handler` on the main queue when `kind` changes. Filters in the closure: a Swift enum
     /// as the `object:` filter is boxed afresh on each call, so NotificationCenter never matches it.
     static func observe(_ kind: WidgetKind, _ handler: @escaping () -> Void) -> NSObjectProtocol {
-        NotificationCenter.default.addObserver(forName: changed, object: nil, queue: .main) { note in
+        let token = NotificationCenter.default.addObserver(forName: changed, object: nil, queue: .main) { note in
             if (note.object as? WidgetKind) == kind { handler() }
         }
+        cells[kind, default: []].removeAll { $0.value == nil }
+        cells[kind, default: []].append(Weak(token))
+        return token
     }
 
     static func tileImage(size: CGFloat, top: String, main: String) -> NSImage {
@@ -166,7 +183,7 @@ public enum DockWidgets {
             if isTemporary(url) {
                 let keptDir = dir.appendingPathComponent(".kept").resolvingSymlinksInPath().path
                 let same = parked.contains { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path.hasPrefix(keptDir) && ($0 as NSString).lastPathComponent == url.lastPathComponent
-                    && FileManager.default.contentsEqual(atPath: $0, andPath: url.path) }
+                    && sameFileStamp($0, url.path) }
                 if same { continue }   // this file was parked already
                 if let kept = keepCopy(url, in: dir) { url = kept }
             }
@@ -191,8 +208,7 @@ public enum DockWidgets {
         }
     }
 
-    /// True only for a shelf link itself: a symlink directly inside the shelf folder. Anything
-    /// else named by a drag (another app can put any path there) must never be removed.
+    /// True for files in the per-user temporary folders (/var/folders, NSTemporaryDirectory()), which macOS may delete later.
     static func isTemporary(_ url: URL) -> Bool {
         let path = url.resolvingSymlinksInPath().path
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
@@ -210,6 +226,16 @@ public enum DockWidgets {
         } catch { return nil }
     }
 
+    // shortcut: size+mtime, not bytes; a different file with identical name, size and mtime is treated as already parked
+    private static func sameFileStamp(_ a: String, _ b: String) -> Bool {
+        let fm = FileManager.default
+        guard let x = try? fm.attributesOfItem(atPath: a), let y = try? fm.attributesOfItem(atPath: b) else { return false }
+        return (x[.size] as? NSNumber) == (y[.size] as? NSNumber)
+            && (x[.modificationDate] as? Date) == (y[.modificationDate] as? Date)
+    }
+
+    /// True only for a shelf link itself: a symlink directly inside the shelf folder. Anything
+    /// else named by a drag (another app can put any path there) must never be removed.
     static func isShelfLink(_ path: String, in dir: URL = shelfDirectory) -> Bool {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == dir.resolvingSymlinksInPath().path,
@@ -218,6 +244,9 @@ public enum DockWidgets {
         return type == .typeSymbolicLink
     }
 
+    /// Where discarded .kept copies go; tests swap in removeItem so nothing reaches ~/.Trash.
+    static var trash: (URL) -> Void = { try? FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+
     static func clearShelf(in dir: URL = shelfDirectory) {
         for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         where isShelfLink(dir.appendingPathComponent(name).path, in: dir) {
@@ -225,7 +254,20 @@ public enum DockWidgets {
         }
         // Copies kept for temporary files go to the Trash, not away for good.
         let kept = dir.appendingPathComponent(".kept")
-        if FileManager.default.fileExists(atPath: kept.path) { try? FileManager.default.trashItem(at: kept, resultingItemURL: nil) }
+        if FileManager.default.fileExists(atPath: kept.path) { trash(kept) }
+        NotificationCenter.default.post(name: changed, object: WidgetKind.shelf)
+    }
+
+    /// Un-parks one entry. If `discardKept`, the copy kept for a temporary file goes to the Trash too.
+    static func unpark(_ link: URL, in dir: URL = shelfDirectory, discardKept: Bool) {
+        guard isShelfLink(link.path, in: dir) else { return }
+        let target = FileManager.default.destinationOfSymbolicLinkSafe(link).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
+        try? FileManager.default.removeItem(at: link)   // the link only
+        let kept = dir.appendingPathComponent(".kept").resolvingSymlinksInPath()
+        if discardKept, let folder = target?.deletingLastPathComponent(),
+           folder.deletingLastPathComponent().path == kept.path {   // exactly .kept/<UUID>/
+            trash(folder)
+        }
         NotificationCenter.default.post(name: changed, object: WidgetKind.shelf)
     }
 

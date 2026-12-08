@@ -1,20 +1,32 @@
 import AppKit
 import ConfigKit
 import DockKit
+import SpacesKit
 
 // Dock editing used by the menu bar and Settings (split out to keep files small).
 extension DockmanController {
     // MARK: - Status-item actions
 
-    /// A SpaceRef for the Space currently shown on the primary display.
+    /// A SpaceRef for the Space currently shown on the display the user is on.
     func currentSpaceRef() -> SpaceRef? {
-        let topology = monitor.topology
-        guard let display = topology.displays.first, let current = display.currentSpace else { return nil }
-        let ordinal = display.spaces.firstIndex(where: { $0.id == current.id })
+        guard let display = activeManagedDisplay(), let current = display.currentSpace else { return nil }
+        // Same user-desktop list BindingResolver resolves ordinals against.
+        let ordinal = display.spaces.filter { $0.type == .user }.firstIndex(where: { $0.id == current.id })
         return SpaceRef(spaceUUID: current.uuid,
                         spaceID: current.id,
                         displayUUID: display.displayIdentifier,
                         ordinalIndex: ordinal)
+    }
+
+    /// Managed display the user is on (the screen under the mouse); falls back to the first.
+    func activeManagedDisplay() -> ManagedDisplay? {
+        let topology = monitor.topology
+        if topology.spansDisplays { return topology.displays.first }
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }),
+           let uuid = DockController.uuid(for: screen),
+           let match = topology.displays.first(where: { $0.displayIdentifier == uuid }) { return match }
+        return topology.displays.first
     }
 
     func dock(_ id: UUID) -> DockModel? { config.docks.first { $0.id == id } }
@@ -72,6 +84,17 @@ extension DockmanController {
         persistAndReconcile()
     }
 
+    /// A vertical (or any-edge) Dock on every desktop, in one step.
+    func newDock(on edge: Appearance.Edge) {
+        let names: [Appearance.Edge: String] = [.left: "Left Dock", .right: "Right Dock", .top: "Top Dock", .bottom: "Bottom Dock"]
+        var dock = makeDefaultDock(name: names[edge] ?? "Dock \(config.docks.count + 1)")
+        dock.appearance.edge = edge
+        dock.binding = .allSpaces
+        recordUndo()
+        config.docks.append(dock)
+        persistAndReconcile()
+    }
+
     func applyTheme(_ id: UUID, _ theme: Appearance.Theme) { mutate(id) { $0.appearance.apply(theme) } }
 
     /// Copy a dock (items, look, behaviour, placement) under a new id, right after the original.
@@ -99,8 +122,13 @@ extension DockmanController {
     func importDocks(from url: URL) throws {
         let imported = try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
         guard !imported.docks.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        var docks = imported.docks
+        var seen = Set<UUID>()
+        for i in docks.indices where !seen.insert(docks[i].id).inserted { docks[i].id = UUID() }   // repeated ids would share one DockController
+        // Imported scripts ask before their first run, like synced ones.
+        SyncedFiles.markNew(incoming: docks.flatMap(\.items), local: (config.docks + config.profiles.flatMap(\.docks)).flatMap(\.items))
         recordUndo()
-        config.docks = imported.docks
+        config.docks = docks
         persistAndReconcile()
     }
 

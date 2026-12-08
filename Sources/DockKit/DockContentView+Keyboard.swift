@@ -17,6 +17,20 @@ extension DockContentView {
         return true
     }
 
+    /// What `activateItem(number:)` would open, for a confirmation prompt.
+    public func describeItem(number: Int) -> String? {
+        let cells = allCells.compactMap { $0 as? DockItemCell }
+        guard number >= 1, number <= cells.count else { return nil }
+        switch cells[number - 1].item {
+        case .app(let path, let label), .file(let path, let label), .folder(let path, let label, _):
+            return [label, path].compactMap { $0 }.joined(separator: "\n")
+        case .action(let action):
+            return [action.label, DockmanURL.describe(action)].compactMap { $0 }.joined(separator: "\n")
+        case let other:
+            return "\(other)"
+        }
+    }
+
     public func beginKeyboardFocus() {
         guard !focusableViews.isEmpty else { onKeyboardFocusEnded?(); return }
         keyboardIndex = 0

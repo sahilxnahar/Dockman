@@ -13,7 +13,6 @@ typealias CGSConnectionID = Int32
 final class SkyLightSymbols {
     typealias MainConnectionIDFn            = @convention(c) () -> CGSConnectionID
     typealias CopyManagedDisplaySpacesFn    = @convention(c) (CGSConnectionID) -> Unmanaged<CFArray>?
-    typealias ManagedDisplayGetCurrentSpaceFn = @convention(c) (CGSConnectionID, CFString) -> UInt64
     typealias AddWindowsToSpacesFn          = @convention(c) (CGSConnectionID, CFArray, CFArray) -> Void
     typealias RemoveWindowsFromSpacesFn     = @convention(c) (CGSConnectionID, CFArray, CFArray) -> Void
     typealias MoveWindowsToManagedSpaceFn   = @convention(c) (CGSConnectionID, CFArray, UInt64) -> Void
@@ -22,7 +21,6 @@ final class SkyLightSymbols {
 
     let mainConnectionID:            MainConnectionIDFn?
     let copyManagedDisplaySpaces:    CopyManagedDisplaySpacesFn?
-    let managedDisplayGetCurrentSpace: ManagedDisplayGetCurrentSpaceFn?
     let addWindowsToSpaces:          AddWindowsToSpacesFn?
     let removeWindowsFromSpaces:     RemoveWindowsFromSpacesFn?
     let moveWindowsToManagedSpace:   MoveWindowsToManagedSpaceFn?
@@ -50,8 +48,6 @@ final class SkyLightSymbols {
             ["SLSMainConnectionID", "CGSMainConnectionID"], MainConnectionIDFn.self)
         copyManagedDisplaySpaces = sym(
             ["SLSCopyManagedDisplaySpaces", "CGSCopyManagedDisplaySpaces"], CopyManagedDisplaySpacesFn.self)
-        managedDisplayGetCurrentSpace = sym(
-            ["SLSManagedDisplayGetCurrentSpace", "CGSManagedDisplayGetCurrentSpace"], ManagedDisplayGetCurrentSpaceFn.self)
         addWindowsToSpaces = sym(
             ["SLSAddWindowsToSpaces", "CGSAddWindowsToSpaces"], AddWindowsToSpacesFn.self)
         removeWindowsFromSpaces = sym(

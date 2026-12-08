@@ -78,13 +78,22 @@ public enum WindowShare {
         FileManager.default.temporaryDirectory.appendingPathComponent("Dockman Share", isDirectory: true)
     }
 
-    /// Deletes every earlier shared image. Runs before each share; also safe to call at launch.
-    public nonisolated static func cleanUp() { try? FileManager.default.removeItem(at: shareRoot) }
+    /// Deletes earlier shared images: all of them at launch, and before each share only those
+    /// older than `olderThan` seconds, so a share service still reading the last one keeps it.
+    public nonisolated static func cleanUp(olderThan age: TimeInterval = 0) {
+        let fm = FileManager.default
+        guard age > 0 else { try? fm.removeItem(at: shareRoot); return }
+        let dirs = (try? fm.contentsOfDirectory(at: shareRoot, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        for dir in dirs {
+            let created = (try? dir.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+            if Date().timeIntervalSince(created) > age { try? fm.removeItem(at: dir) }
+        }
+    }
 
     /// Writes the image, private to this user, into a fresh folder of its own so a share service
     /// still reading an earlier file is never overwritten. Returns nil on failure.
     nonisolated static func writeShareFile(_ png: Data, title: String) -> URL? {
-        cleanUp()
+        cleanUp(olderThan: 600)
         let fm = FileManager.default
         let dir = shareRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let file = dir.appendingPathComponent(fileName(for: title))

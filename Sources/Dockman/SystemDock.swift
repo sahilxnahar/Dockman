@@ -21,10 +21,11 @@ enum SystemDock {
         default: edge = .bottom
         }
         // While hidden the Dock is shrunk, so read the size it had before.
-        let tile = saved?.tilesize ?? (looksHiddenByDockman ? recovered(priorAutohide: false).tilesize : nil)
+        let live = looksHiddenByDockman ? saved : nil   // saved settings outlive a crash restore
+        let tile = live?.tilesize ?? (looksHiddenByDockman ? recovered(priorAutohide: false).tilesize : nil)
             ?? (d?.object(forKey: "tilesize") as? Double) ?? 48
         let large = d?.object(forKey: "largesize") as? Double
-        let magnify = saved?.magnification ?? (looksHiddenByDockman ? recovered(priorAutohide: false).magnification : nil)
+        let magnify = live?.magnification ?? (looksHiddenByDockman ? recovered(priorAutohide: false).magnification : nil)
             ?? d?.bool(forKey: "magnification") ?? false
         let size = MacDockPrefs.size(tile: tile, large: large, magnification: magnify)
         return (edge, size.iconSize, size.magnifies, size.scale)
@@ -33,6 +34,10 @@ enum SystemDock {
     /// Hide the Dock: see `MacDockPrefs.hideArgs`. The user's own settings are saved the
     /// first time only, so hiding again (every launch in Replace mode) never saves our shrink.
     static func hide(priorAutohide: Bool) {
+        flush()
+        // Saved settings without the hide marker are left over from a crash the watcher
+        // already undid: the Dock shows the user's own settings again, so save those afresh.
+        if saved != nil, !looksHiddenByDockman { saved = nil }
         if saved == nil {
             let d = UserDefaults(suiteName: "com.apple.dock")
             if !looksHiddenByDockman {
@@ -50,22 +55,26 @@ enum SystemDock {
         startCrashWatcher()
     }
 
-    /// One watcher per run: if Dockman dies without restoring, it puts the Dock back.
-    private static var watcherStarted = false
+    /// One watcher per hide: if Dockman dies without restoring, it puts the Dock back.
+    /// Restoring stops it, so hiding again starts one with the settings saved then.
+    private static var watcher: Process?
     private static func startCrashWatcher() {
-        guard !watcherStarted, let saved else { return }
-        watcherStarted = true
+        guard watcher?.isRunning != true, let saved else { return }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", MacDockPrefs.watcherScript(pid: getpid(), restore: MacDockPrefs.restoreArgs(saved))]
         try? process.run()   // not waited on: it outlives Dockman by design
+        watcher = process
     }
 
     /// Put the Dock back exactly as it was. `priorAutohide` is only a fallback for Docks
     /// hidden by older builds, which saved nothing but that.
     static func restore(priorAutohide: Bool) {
+        flush()
         MacDockPrefs.restoreArgs(saved ?? recovered(priorAutohide: priorAutohide)).forEach(defaultsWrite)
         saved = nil
+        watcher?.terminate()
+        watcher = nil
         UserDefaults.standard.removeObject(forKey: priorSizeKey)
         UserDefaults.standard.removeObject(forKey: priorMagnifyKey)
         restartDock()
@@ -81,7 +90,8 @@ enum SystemDock {
 
     /// The Dock still carries Dockman's hide marker (e.g. after a crash or force-quit).
     static var looksHiddenByDockman: Bool {
-        (UserDefaults(suiteName: "com.apple.dock")?.object(forKey: "autohide-delay") as? Double) == MacDockPrefs.hiddenDelay
+        flush()
+        return (UserDefaults(suiteName: "com.apple.dock")?.object(forKey: "autohide-delay") as? Double) == MacDockPrefs.hiddenDelay
     }
 
     /// The user's own Dock settings while Dockman has it hidden.
@@ -111,13 +121,21 @@ enum SystemDock {
     private static func restartDock() {
         run("/usr/bin/killall", ["Dock"])
     }
+    // One serial queue keeps the writes in order before killall, off the main thread.
+    private static let queue = DispatchQueue(label: "SystemDock.defaults")
+    private static let flushAtExit: Void = { atexit { SystemDock.flush() } }()   // a restore at quit finishes before exit
     private static func run(_ path: String, _ args: [String]) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = args
-        try? process.run()
-        process.waitUntilExit()
+        _ = flushAtExit
+        queue.async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = args
+            try? process.run()
+            process.waitUntilExit()
+        }
     }
+    /// Wait for queued writes; only blocks while a hide/restore is still in flight.
+    static func flush() { queue.sync {} }
 }
 
 /// Reads the macOS Dock's pinned apps/folders so a Dockman dock can mirror them, and
@@ -125,6 +143,7 @@ enum SystemDock {
 final class SystemDockMirror {
     var onChange: (() -> Void)?
     private var source: DispatchSourceFileSystemObject?
+    private var stopped = true
     private let plist = NSHomeDirectory() + "/Library/Preferences/com.apple.dock.plist"
 
     /// The macOS Dock's layout as Dockman items: apps, the running-apps zone, folders, Trash.
@@ -220,17 +239,29 @@ final class SystemDockMirror {
     }
 
     func start() {
-        guard source == nil else { return }
+        stopped = false
+        _ = Volumes.ejectable()   // runs once at launch: starts the volume watcher so the first Trash menu already lists drives
+        attach(attempt: 0)
+    }
+
+    private func attach(attempt: Int) {
+        guard source == nil, !stopped else { return }
         let fd = open(plist, O_EVTONLY)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            // The plist may not be back yet after an atomic replace: retry at 1, 2, 4, 8 and 16 s.
+            if attempt < 5 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(1 << attempt)) { [weak self] in self?.attach(attempt: attempt + 1) }
+            }
+            return
+        }
         let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend],
                                                             queue: .main)
         src.setEventHandler { [weak self, weak src] in
             guard let self else { return }
             // Preferences are saved by atomic replace: re-attach to the new file.
             if let src, src.data.contains(.rename) || src.data.contains(.delete) {
-                self.stop()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.start() }
+                self.source?.cancel(); self.source = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.attach(attempt: 0) }
             }
             self.onChange?()
         }
@@ -239,5 +270,5 @@ final class SystemDockMirror {
         source = src
     }
 
-    func stop() { source?.cancel(); source = nil }
+    func stop() { stopped = true; source?.cancel(); source = nil }
 }

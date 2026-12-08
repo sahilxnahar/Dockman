@@ -176,9 +176,10 @@ public enum SmartBadges {
 
     /// Events starting in the next 10 minutes, only if Calendar access was already granted
     /// (the Next Event widget is where the user grants it; this never asks).
+    nonisolated private static let store = EKEventStore()   // its own store, used only on `queue`
     nonisolated private static func upcomingEvents(now: Date) -> [Event] {
         guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
-        let store = DockWidgets.eventStore
+        let store = Self.store
         let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-60),
                                                  end: now.addingTimeInterval(lookahead), calendars: nil)
         return store.events(matching: predicate).filter { !$0.isAllDay }.map { e in

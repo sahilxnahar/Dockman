@@ -42,7 +42,7 @@ public enum WindowSnap {
         // The document window, not a floating palette or sheet that happens to have focus.
         let appEl = AppControl.element(for: app)
         let candidates = [kAXMainWindowAttribute, kAXFocusedWindowAttribute].compactMap {
-            AppControl.value(appEl, $0).map { $0 as! AXUIElement }
+            AppControl.value(appEl, $0).flatMap(AppControl.axElement)
         }
         let standard = candidates.first { AppControl.value($0, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole }
         guard let window = standard ?? AppControl.windows(of: app).first?.element,

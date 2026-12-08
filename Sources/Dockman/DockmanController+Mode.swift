@@ -5,9 +5,13 @@ import Foundation
 /// The two ways Dockman can sit alongside the macOS Dock (chosen on first launch,
 /// switchable in Settings ▸ General).
 extension DockmanController {
-    func setMode(_ mode: DockmanMode) {
+    /// `recording: false` for the automatic Replace→Keep fallback, which the edit before it already recorded.
+    func setMode(_ mode: DockmanMode, recording: Bool = true) {
         // Re-confirming the current mode (Welcome guide ▸ Continue) must change nothing.
         guard config.global.mode != mode else { return }
+        // Never undo back to "no mode chosen": the first choice starts the history afresh.
+        if config.global.mode == nil { undoStack.removeAll(); redoStack.removeAll(); publishUndo() }
+        else if recording { recordUndo() }   // a switch turns Docks on and off, so undo must step back over it
         config.global.mode = mode
         switch mode {
         case .replace:

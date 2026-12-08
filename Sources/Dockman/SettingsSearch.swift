@@ -22,7 +22,7 @@ let settingsSearchIndex: [SettingsSearchEntry] = [
     .init(page: "General", title: "Sync", keywords: ["Sync settings through a folder", "iCloud", "Restore Previous Settings"]),
     .init(page: "General", title: "Scripts", keywords: ["Run my scripts on events", "Automation"]),
     .init(page: "General", title: "Notch Shelf", keywords: ["Show on displays without a notch", "Shelf", "Notch"]),
-    .init(page: "General", title: "Docks", keywords: ["Add Dock on Current Desktop", "Add Copy of the macOS Dock", "Export Docks", "Import Docks"]),
+    .init(page: "General", title: "Docks", keywords: ["Add Left Dock", "Add Right Dock", "Vertical", "Side", "Add Dock on Current Desktop", "Add Copy of the macOS Dock", "Export Docks", "Import Docks"]),
     .init(page: "General", title: "Window Previews", keywords: ["Memory", "Clear"]),
     .init(page: "General", title: "About", keywords: ["Version", "Scripting", "URL"]),
     .init(page: "Items", title: "Items", keywords: ["Add Item", "App", "File", "Folder", "App Folder", "Separator", "Spacer",

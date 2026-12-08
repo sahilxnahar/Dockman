@@ -7,15 +7,15 @@ import ConfigKit
 /// moment, and a small picker of layouts drops in. Release over a zone
 /// and the window takes that zone's frame.
 ///
-/// Energy: one global mouse monitor (drag + up) while enabled, no polling. Accessibility is read
-/// only during a drag, and only until the window under the pointer is seen moving (or the drag is ruled out).
+/// Energy: one global mouse monitor (drag + up) while enabled, no polling. A drag is checked against
+/// window-server bounds only; Accessibility is read once, when a drag is seen moving the window.
 public final class SnapLayouts: NSObject {
     public static let shared = SnapLayouts()
 
     private enum Gesture {
         case idle, rejected
         /// The window under the pointer when the drag began; a drag that moves it (same size) is a window move.
-        case candidate(AXUIElement, origin: CGPoint, size: CGSize, checks: Int)
+        case candidate(id: CGWindowID, pid: pid_t, origin: CGPoint, size: CGSize, checks: Int)
         case moving(AXUIElement)
     }
 
@@ -56,14 +56,16 @@ public final class SnapLayouts: NSObject {
             return
         case .idle:
             gesture = begin() ?? .rejected
-        case let .candidate(window, origin, size, checks):
-            guard let now = Self.frame(of: window) else { gesture = .rejected; return }
+        case let .candidate(id, pid, origin, size, checks):
+            guard let now = Self.bounds(of: id) else { gesture = .rejected; return }
             if now.origin == origin {
-                gesture = checks >= 8 ? .rejected : .candidate(window, origin: origin, size: size, checks: checks + 1)
-            } else {
+                gesture = checks >= 8 ? .rejected : .candidate(id: id, pid: pid, origin: origin, size: size, checks: checks + 1)
+            } else if now.size == size, let window = Self.axWindow(pid: pid, id: id) {
                 // Moved at the same size: a title-bar drag. A changed size is an edge resize.
-                gesture = now.size == size ? .moving(window) : .rejected
+                gesture = .moving(window)
                 track()
+            } else {
+                gesture = .rejected
             }
         case .moving:
             track()
@@ -76,35 +78,37 @@ public final class SnapLayouts: NSObject {
         guard AXIsProcessTrusted() else { return nil }
         let p = NSEvent.mouseLocation, primaryMaxY = NSScreen.screens.first?.frame.maxY ?? 0
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        guard let hit = Self.window(at: CGPoint(x: p.x, y: primaryMaxY - p.y), in: info,
-                                    excluding: ProcessInfo.processInfo.processIdentifier),
-              let list = AppControl.value(AXUIElementCreateApplication(hit.pid), kAXWindowsAttribute) as? [AXUIElement],
-              let window = list.first(where: { RemoteWindows.windowID(of: $0) == hit.id }),
-              let f = Self.frame(of: window) else { return nil }
-        return .candidate(window, origin: f.origin, size: f.size, checks: 0)
+        let q = CGPoint(x: p.x, y: primaryMaxY - p.y)
+        // Content drags cost no Accessibility call: the window's bounds are watched until it moves (or 8 events pass).
+        guard let hit = Self.window(at: q, in: info, excluding: ProcessInfo.processInfo.processIdentifier) else { return nil }
+        return .candidate(id: hit.id, pid: hit.pid, origin: hit.bounds.origin, size: hit.bounds.size, checks: 0)
+    }
+
+    /// A window's bounds from the window server (top-left origin, like Accessibility); never waits on the app.
+    private static func bounds(of id: CGWindowID) -> CGRect? {
+        guard let w = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+              let d = w[kCGWindowBounds as String] else { return nil }
+        return CGRect(dictionaryRepresentation: d as! CFDictionary)
+    }
+
+    /// The Accessibility element for window `id` of `pid`, once it is known to be moving.
+    private static func axWindow(pid: pid_t, id: CGWindowID) -> AXUIElement? {
+        let list = AppControl.value(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement]
+        return list?.first { RemoteWindows.windowID(of: $0) == id }
     }
 
     /// The topmost normal window (layer 0, at least 100×60, not `pid`'s) containing `p`, from a
     /// front-to-back CGWindowList. `p` is in window-server coordinates (top-left origin).
-    static func window(at p: CGPoint, in info: [[String: Any]], excluding pid: pid_t) -> (id: CGWindowID, pid: pid_t)? {
+    static func window(at p: CGPoint, in info: [[String: Any]], excluding pid: pid_t) -> (id: CGWindowID, pid: pid_t, bounds: CGRect)? {
         for w in info {
             guard (w[kCGWindowLayer as String] as? Int) == 0,
                   let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, owner != pid,
                   let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let d = w[kCGWindowBounds as String], let r = CGRect(dictionaryRepresentation: d as! CFDictionary),
                   r.width >= 100, r.height >= 60, r.contains(p) else { continue }
-            return (id, owner)
+            return (id, owner, r)
         }
         return nil
-    }
-
-    /// Position and size in Accessibility coordinates.
-    private static func frame(of window: AXUIElement) -> CGRect? {
-        guard let p = WindowSnap.axValue(window, kAXPositionAttribute), let s = WindowSnap.axValue(window, kAXSizeAttribute)
-        else { return nil }
-        var pos = CGPoint.zero, size = CGSize.zero
-        guard AXValueGetValue(p, .cgPoint, &pos), AXValueGetValue(s, .cgSize, &size) else { return nil }
-        return CGRect(origin: pos, size: size)
     }
 
     private func track() {

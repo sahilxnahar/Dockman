@@ -5,6 +5,7 @@ import AppKit
 /// never interferes with the picker.
 public final class IdentifyOverlay {
     private var windows: [String: NSWindow] = [:]   // monitor uuid -> overlay window
+    private var builtFrom: [String: MonitorInfo] = [:]   // what each window's labels were drawn from
     private var hideWork: DispatchWorkItem?
     private var hoveredUUID: String?
 
@@ -46,8 +47,12 @@ public final class IdentifyOverlay {
     }
 
     private func showWindow(for monitor: MonitorInfo) {
-        let win = windows[monitor.uuid] ?? makeWindow(for: monitor)
-        windows[monitor.uuid] = win
+        if builtFrom[monitor.uuid] != monitor {   // ordinal/name/main changed after a rearrange
+            windows[monitor.uuid]?.orderOut(nil)
+            windows[monitor.uuid] = makeWindow(for: monitor)
+            builtFrom[monitor.uuid] = monitor
+        }
+        guard let win = windows[monitor.uuid] else { return }
         // Re-center in case the display moved/resized.
         let side: CGFloat = 220
         let rect = NSRect(x: monitor.frame.midX - side / 2,

@@ -33,8 +33,8 @@ final class DockmanController: ObservableObject {
     var refusedAppShortcuts: Set<String> = []
     private var focusedDock: UUID?
     /// Undo/redo history of dock layouts (items, docks added/removed), newest last.
-    var undoStack: [[DockModel]] = []
-    var redoStack: [[DockModel]] = []
+    var undoStack: [UndoSnapshot] = []
+    var redoStack: [UndoSnapshot] = []
     var lastUndoRecord = Date.distantPast
     /// The frontmost app other than Dockman itself, for app-triggered docks.
     private(set) var frontAppPath: String?
@@ -374,6 +374,10 @@ final class DockmanController: ObservableObject {
     }
 
     func persistAndReconcile() {
+        // Never leave the user without a Dock: Replace with no Dockman Dock on brings the macOS Dock back.
+        if config.global.mode == .replace, !config.docks.contains(where: \.enabled) {
+            return setMode(.addOn, recording: false)   // persists, reconciles and unhides the macOS Dock itself
+        }
         try? store.save(config)
         reconcileAll()
     }
@@ -455,6 +459,8 @@ final class DockmanController: ObservableObject {
                                         replaceMode: config.global.mode == .replace) else { NSSound.beep(); return }
         handle(command)
     }
+
+    func describeItem(dock id: UUID, number: Int) -> String? { controllers[id]?.describeItem(number: number) }
 
     func dockID(named name: String) -> UUID? {
         config.docks.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })?.id

@@ -49,7 +49,7 @@ enum AXFrame {
     static func frontWindow(of app: NSRunningApplication) -> AXUIElement? {
         let appEl = AppControl.element(for: app)
         let candidates = [kAXMainWindowAttribute, kAXFocusedWindowAttribute].compactMap {
-            AppControl.value(appEl, $0).map { $0 as! AXUIElement }
+            AppControl.value(appEl, $0).flatMap(AppControl.axElement)
         }
         return candidates.first { AppControl.value($0, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole }
             ?? AppControl.windows(of: app).first?.element
@@ -107,6 +107,11 @@ public enum WindowStash {
     private static func restore(_ entry: (window: AXUIElement, origin: CGPoint),
                                 screens: [(frame: CGRect, visible: CGRect)]) -> Bool {
         guard let now = AXFrame.get(entry.window) else { return false }
+        return move(entry, now: now, screens: screens)
+    }
+
+    private static func move(_ entry: (window: AXUIElement, origin: CGPoint), now: CGRect,
+                             screens: [(frame: CGRect, visible: CGRect)]) -> Bool {
         let origin = restoredOrigin(original: CGRect(origin: entry.origin, size: now.size), current: now, screens: screens)
         return AXFrame.setOrigin(entry.window, origin)
     }
@@ -139,19 +144,32 @@ public enum WindowStash {
         else { NSSound.beep(); return }
         _ = quitObserver
         stashed[pid, default: []].append((window, frame.origin))
-        AXFrame.setOrigin(window, origin)
+        if !AXFrame.setOrigin(window, origin), AXFrame.get(window)?.origin == frame.origin {
+            stashed[pid]?.removeLast(); NSSound.beep()   // definitely didn't move; a timed-out move may still land, so keep that entry
+        }
     }
 
     /// Put back every window stashed from `app` and bring the last one forward. false when nothing
     /// moved, so a tile click falls through to normal activation. A resting (hung) app keeps its entries
-    /// for a later try; windows that can't be read are dropped.
+    /// for a later try, as do windows whose move timed out; other failures and unreadable windows are dropped.
     @discardableResult
     public static func unstash(_ app: NSRunningApplication) -> Bool {
         let pid = app.processIdentifier
         guard !AXBackoff.shared.isResting(pid), let list = stashed.removeValue(forKey: pid), !list.isEmpty else { return false }
         let screens = axScreens()
-        guard let last = list.filter({ restore($0, screens: screens) }).last else { return false }
-        AppControl.raise(last.window, in: app)
+        var last: AXUIElement?
+        var failed: [(window: AXUIElement, origin: CGPoint)] = []
+        for entry in list {
+            guard let now = AXFrame.get(entry.window) else {   // resting after a timeout: retry later; else closed: forget it
+                if AXBackoff.shared.isResting(pid) { failed.append(entry) }
+                continue
+            }
+            if move(entry, now: now, screens: screens) { last = entry.window }
+            else if AXBackoff.shared.isResting(pid) { failed.append(entry) }   // timed out (busy app): retry later; any other failure is dropped
+        }
+        if !failed.isEmpty { stashed[pid] = failed }   // the next click retries
+        guard let last else { return false }
+        AppControl.raise(last, in: app)
         return true
     }
 
@@ -175,6 +193,7 @@ extension DockContentView {
 
     @objc func ctxToggleStash(_ sender: NSMenuItem) {
         guard let app = sender.representedObject as? NSRunningApplication else { return }
-        if !WindowStash.unstash(app) { WindowStash.stash(app) }
+        // Branch on the state the menu title was built from, so "Unstash" can never stash.
+        if WindowStash.isStashed(app) { WindowStash.unstash(app) } else { WindowStash.stash(app) }
     }
 }

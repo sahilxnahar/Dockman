@@ -22,7 +22,7 @@ public final class WindowPreview {
     static let openDelay: TimeInterval = 0.45
     static let switchDelay: TimeInterval = 0.06
     static let closeDelay: TimeInterval = 0.25
-    static let maxTiles = 8
+    nonisolated static let maxTiles = 8
 
     var panel: NSPanel?
     weak var owner: NSView?
@@ -88,16 +88,17 @@ public final class WindowPreview {
         generation += 1
         stopLive()
         let token = generation
-        let axEntries = Self.accessibilityWindows(of: app)
         let canCapture = CGPreflightScreenCaptureAccess()
-
-        guard canCapture else {
-            // Titles only, plus a way to turn thumbnails on.
-            guard !axEntries.isEmpty || !AXIsProcessTrusted() else { dismiss(); return }
-            show(entries: axEntries, app: app, cell: cell, edge: edge, needsPermission: true)
-            return
-        }
         Task { @MainActor in
+            // Accessibility can stall on a slow or hung app; keep it off the main thread.
+            let axEntries = await Task.detached(priority: .userInitiated) { Self.accessibilityWindows(of: app) }.value
+            guard token == self.generation, cell.window != nil else { return }
+            guard canCapture else {
+                // Titles only, plus a way to turn thumbnails on.
+                guard !axEntries.isEmpty || !AXIsProcessTrusted() else { self.dismiss(); return }
+                self.show(entries: axEntries, app: app, cell: cell, edge: edge, needsPermission: true)
+                return
+            }
             let entries = await Self.capture(app: app, matching: axEntries)
             for entry in entries {
                 if let image = entry.image, let window = entry.window { MacDockExtras.remember(image, appPath: appPath, window: window) }
@@ -130,7 +131,8 @@ public final class WindowPreview {
     }
 
     /// Same as above against an already-fetched window list, so a caller covering many apps fetches it once.
-    static func capture(app: NSRunningApplication, matching axEntries: [Entry], in content: SCShareableContent) async -> [Entry] {
+    static func capture(app: NSRunningApplication, matching axEntries: [Entry], in content: SCShareableContent,
+                        limit: Int = maxTiles) async -> [Entry] {
         var candidates = content.windows.filter {
             $0.owningApplication?.processID == app.processIdentifier
                 && $0.windowLayer == 0 && $0.frame.width > 80 && $0.frame.height > 60
@@ -143,13 +145,16 @@ public final class WindowPreview {
                               minimized: false, window: nil, image: nil), $0) }
         } else {
             for entry in axEntries {
-                let index = candidates.firstIndex { ($0.title ?? "") == entry.title }
+                // Window-server id first: same-titled windows ("zsh", "Untitled") must not swap thumbnails.
+                let wid = entry.window.flatMap(WindowToDesktop.windowID(of:))
+                let index = candidates.firstIndex { wid != nil && $0.windowID == wid }
+                    ?? candidates.firstIndex { ($0.title ?? "") == entry.title }
                     ?? (axEntries.count == 1 ? candidates.firstIndex { $0.isOnScreen } : nil)
                 entries.append((entry, index.map { candidates.remove(at: $0) }))
             }
         }
         var result: [Entry] = []
-        for (entry, scWindow) in entries.prefix(maxTiles) {
+        for (entry, scWindow) in entries.prefix(limit) {
             var entry = entry
             if let scWindow, !entry.minimized {
                 entry.image = await thumbnail(of: scWindow)
@@ -179,15 +184,27 @@ public final class WindowPreview {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         let wasVisible = panel.isVisible
-        let content = PreviewContent(entries: entries, app: app, vertical: edge.isVertical, needsPermission: needsPermission,
-                                     onPick: { [weak self] entry in
-                                         if let w = entry.window { AppControl.raise(w, in: app) } else { app.activate() }
-                                         self?.dismiss()
-                                     },
-                                     onAllow: { [weak self] in
-                                         self?.dismiss()
-                                         CGRequestScreenCaptureAccess()
-                                     })
+        var shown = Array(entries.prefix(Self.maxTiles))
+        let build = { [weak self] (shown: [Entry]) in
+            PreviewContent(entries: shown, app: app, vertical: edge.isVertical, needsPermission: needsPermission,
+                           onPick: { entry in
+                               if let w = entry.window { AppControl.raise(w, in: app) } else { app.activate() }
+                               self?.dismiss()
+                           },
+                           onAllow: {
+                               self?.dismiss()
+                               CGRequestScreenCaptureAccess()
+                           })
+        }
+        var content = build(shown)
+        // Drop the backmost windows until the panel fits the screen, so no tile lands off screen.
+        if let visible = (cell.window?.screen ?? NSScreen.main)?.visibleFrame {
+            while shown.count > 1, edge.isVertical ? content.fittingSize.height > visible.height - 12
+                                                   : content.fittingSize.width > visible.width - 12 {
+                shown.removeLast()
+                content = build(shown)
+            }
+        }
         panel.contentView = content
         let size = content.fittingSize
         panel.setFrame(Self.frame(size: size, beside: cell, edge: edge), display: true)
@@ -206,7 +223,7 @@ public final class WindowPreview {
         }
         NSAccessibility.post(element: content, notification: .layoutChanged)
         if !needsPermission { startLive() }
-        loadTabs(entries: entries, app: app, content: content, cell: cell, edge: edge)
+        loadTabs(entries: shown, app: app, content: content, cell: cell, edge: edge)
     }
 
     private func makePanel() -> NSPanel {
@@ -226,6 +243,11 @@ public final class WindowPreview {
     /// Beside the icon, toward the middle of the screen, kept fully on screen.
     static func frame(size: NSSize, beside cell: NSView, edge: Appearance.Edge) -> NSRect {
         guard let window = cell.window else { return NSRect(origin: .zero, size: size) }
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+        var size = size
+        if let visible {   // tabs loaded later can still grow it; cut them off inside rather than go off screen
+            size = NSSize(width: min(size.width, visible.width - 12), height: min(size.height, visible.height - 12))
+        }
         let icon = window.convertToScreen(cell.convert(cell.bounds, to: nil))
         let gap: CGFloat = 8
         var origin: NSPoint
@@ -235,7 +257,7 @@ public final class WindowPreview {
         case .left:   origin = NSPoint(x: icon.maxX + gap, y: icon.midY - size.height / 2)
         case .right:  origin = NSPoint(x: icon.minX - gap - size.width, y: icon.midY - size.height / 2)
         }
-        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+        if let visible {
             origin.x = min(max(origin.x, visible.minX + 6), visible.maxX - size.width - 6)
             origin.y = min(max(origin.y, visible.minY + 6), visible.maxY - size.height - 6)
         }

@@ -66,11 +66,13 @@ public enum SettingsSync {
     /// Only the shared part: display/Space bindings and this Mac's own global switches are left out.
     public static func shared(_ config: Config) -> Config {
         var c = config
-        let strip = { (d: DockModel) -> DockModel in var d = d; d.binding = Binding(); return d }
+        let strip = { (d: DockModel) -> DockModel in var d = d; d.binding = Binding(); d.enabled = true; return d }   // on/off is per Mac (Replace/Keep mode)
         c.docks = c.docks.map(strip)
-        c.profiles = c.profiles.map { Profile(name: $0.name, docks: $0.docks.map(strip)) }
+        // A saved profile's on/off is part of what was saved: only its bindings are per Mac.
+        c.profiles = c.profiles.map { Profile(name: $0.name, docks: $0.docks.map { var d = $0; d.binding = Binding(); return d }) }
         var g = GlobalSettings()
         g.access = config.global.access
+        g.access.dwellClick = AccessPrefs().dwellClick   // per Mac: synced dwell-click could open items on hover
         g.shortcuts = config.global.shortcuts
         c.global = g
         return c
@@ -108,16 +110,33 @@ public enum SettingsSync {
         // Space/display UUIDs differ per Mac: a Dock both Macs know keeps this Mac's binding,
         // a new one starts unbound here.
         let all = local.docks + local.profiles.flatMap(\.docks)
-        let localBindings = Dictionary(all.map { ($0.id, $0.binding) }, uniquingKeysWith: { a, _ in a })
-        let keep = { (d: DockModel) -> DockModel in
+        let localByID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // On/off comes only from Docks live here; a copy saved in a profile says nothing about this Mac's mode.
+        let liveByID = Dictionary(local.docks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Only a mirror that stays live and on counts: a remote live Dock whose `enabled` comes from this Mac.
+        let hasMirror = remote.docks.contains { r in liveByID[r.id].map { $0.mirrorsSystemDock && $0.enabled } ?? false }
+        let keep = { (d: DockModel, live: Bool) -> DockModel in
             var d = d
-            d.binding = localBindings[d.id] ?? Binding()
+            d.binding = localByID[d.id]?.binding ?? Binding()
+            guard live else { return d }   // profile Docks stay as synced until switched to
+            if let l = liveByID[d.id] { d.enabled = l.enabled }   // per Mac: Replace/Keep decides which live Docks are on
+            else if d.mirrorsSystemDock { d.enabled = local.global.mode == .replace && !hasMirror }
+            else if local.global.mode == .replace { d.enabled = false }   // Replace shows one Dock; Keep brings it back
             return d
         }
-        merged.docks = remote.docks.map(keep)
-        merged.profiles = remote.profiles.map { Profile(name: $0.name, docks: $0.docks.map(keep)) }
+        merged.docks = remote.docks.map { keep($0, true) }
+        // Replace needs a Dock on: keep this Mac's own mirror when the folder's Docks leave none.
+        if local.global.mode == .replace, !merged.docks.contains(where: \.enabled),
+           let own = local.docks.first(where: { $0.mirrorsSystemDock && $0.enabled }) {
+            merged.docks.insert(own, at: 0)
+        }
+        merged.profiles = remote.profiles.map { Profile(name: $0.name, docks: $0.docks.map { keep($0, false) }) }
         merged.global = local.global
+        if local.global.mode == .replace {   // setMode(.addOn) turns these back on, as for Docks Replace paused here
+            merged.global.pausedByReplace += merged.docks.filter { liveByID[$0.id] == nil && !$0.mirrorsSystemDock }.map(\.id)
+        }
         merged.global.access = remote.global.access
+        merged.global.access.dwellClick = local.global.access.dwellClick
         merged.global.shortcuts = remote.global.shortcuts
         return merged
     }

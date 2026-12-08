@@ -258,7 +258,7 @@ public final class WindowSwitcher {
             while start < items.count, token == generation {
                 let app = items[start].app
                 let end = items[start...].firstIndex { $0.app.processIdentifier != app.processIdentifier } ?? items.count
-                let shots = await WindowPreview.capture(app: app, matching: items[start..<end].map(\.entry), in: content)
+                let shots = await WindowPreview.capture(app: app, matching: items[start..<end].map(\.entry), in: content, limit: .max)
                 guard token == generation else { return }
                 for (offset, shot) in shots.enumerated() { tiles[start + offset].setThumbnail(shot.image) }
                 start = end

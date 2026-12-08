@@ -135,11 +135,13 @@ public final class ConditionMonitor {
         EKEventStore.authorizationStatus(for: .event) == .fullAccess
     }
 
-    /// A timed calendar event happening now. Never asks for Calendar access.
+    private static let store = EKEventStore()   // its own store, used only on `queue` (the shared one is main-thread)
+
+    /// A timed calendar event happening now. Never asks for Calendar access. Call only on `queue`.
     static func inMeeting() -> Bool {
         inMeeting(authorized: calendarAuthorized) {
             let now = Date()
-            let store = DockWidgets.eventStore
+            let store = Self.store
             let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-12 * 3600), end: now.addingTimeInterval(60), calendars: nil)
             return store.events(matching: predicate).contains { !$0.isAllDay && $0.startDate <= now && $0.endDate > now }
         }

@@ -3,7 +3,14 @@ import AppKit
 /// A proportional mini-map of the display arrangement (docs/09 §2). Tiles are laid
 /// out by real-world position; click selects, hover reports for the identify overlay.
 public final class MonitorMapView: NSView {
-    public var monitors: [MonitorInfo] = [] { didSet { rebuildTracking(); needsDisplay = true } }
+    public var monitors: [MonitorInfo] = [] {
+        didSet {
+            rebuildTracking(); needsDisplay = true
+            // NSAccessibility doesn't retain children between queries, so keep them cached.
+            // Same monitors: keep the elements, so VoiceOver focus survives a rebuild.
+            if axElements.map(\.uuid) != monitors.map(\.uuid) { axElements = monitors.map { MonitorAXElement(view: self, uuid: $0.uuid) } }
+        }
+    }
     public var selected: Set<String> = [] { didSet { needsDisplay = true } }
     public var multiSelect: Bool = true
 
@@ -13,12 +20,16 @@ public final class MonitorMapView: NSView {
     public var onHover: ((String?) -> Void)?
 
     private var trackingArea: NSTrackingArea?
+    private var axElements: [MonitorAXElement] = []
 
     public override var isFlipped: Bool { false }   // y up, so the map matches reality
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Monitors")
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -41,7 +52,7 @@ public final class MonitorMapView: NSView {
         return (scale, offset)
     }
 
-    private func tileRect(_ monitor: MonitorInfo) -> NSRect {
+    fileprivate func tileRect(_ monitor: MonitorInfo) -> NSRect {
         let (scale, offset) = transform()
         let f = monitor.frame
         return NSRect(x: f.minX * scale + offset.x,
@@ -100,14 +111,22 @@ public final class MonitorMapView: NSView {
     public override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         guard let monitor = monitor(at: point) else { return }
+        toggle(monitor)
+    }
+
+    fileprivate func toggle(_ monitor: MonitorInfo) {
         if multiSelect {
-            if selected.contains(monitor.uuid) { selected.remove(monitor.uuid) }
-            else { selected.insert(monitor.uuid) }
+            if selected.contains(monitor.uuid) {
+                guard selected.count > 1 else { NSSound.beep(); return }   // empty would mean "all monitors"
+                selected.remove(monitor.uuid)
+            } else { selected.insert(monitor.uuid) }
         } else {
             selected = [monitor.uuid]
         }
         onSelect?(monitor.uuid)
     }
+
+    public override func accessibilityChildren() -> [Any]? { axElements }
 
     public override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
@@ -127,5 +146,35 @@ public final class MonitorMapView: NSView {
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
         rebuildTracking()
+    }
+}
+
+/// One monitor tile for VoiceOver / Full Keyboard Access; reads live state from the map.
+private final class MonitorAXElement: NSAccessibilityElement {
+    weak var view: MonitorMapView?
+    let uuid: String
+
+    init(view: MonitorMapView, uuid: String) {
+        self.view = view
+        self.uuid = uuid
+        super.init()
+        setAccessibilityParent(view)
+    }
+
+    private var monitor: MonitorInfo? { view?.monitors.first { $0.uuid == uuid } }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { view?.multiSelect == false ? .radioButton : .checkBox }
+    override func accessibilityLabel() -> String? {
+        monitor.map { "Monitor \($0.ordinal), \($0.isMain ? "Main" : $0.name)" }
+    }
+    override func accessibilityValue() -> Any? { (view?.selected.contains(uuid) ?? false) ? 1 : 0 }
+    override func accessibilityFrame() -> NSRect {
+        guard let view, let window = view.window, let monitor else { return .zero }
+        return window.convertToScreen(view.convert(view.tileRect(monitor), to: nil))   // tiles track bounds
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard let view, let monitor else { return false }
+        view.toggle(monitor)
+        return true
     }
 }

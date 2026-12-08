@@ -120,6 +120,9 @@ final class EdgeTrayTests: XCTestCase {
         view.reload()
         XCTAssertEqual(view.itemCount, 1)
 
+        let realTrash = DockWidgets.trash
+        DockWidgets.trash = { try? FileManager.default.removeItem(at: $0) }   // never touch the user's ~/.Trash
+        defer { DockWidgets.trash = realTrash }
         DockWidgets.clearShelf(in: shelf)
         XCTAssertTrue(DockWidgets.shelfItems(in: shelf).isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: b.path))

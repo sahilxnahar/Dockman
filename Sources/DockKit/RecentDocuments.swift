@@ -20,9 +20,10 @@ public enum RecentDocuments {
 
     /// The file's `items`, each a bookmark, resolved without mounting volumes or asking the user.
     static func parse(_ data: Data) -> [URL] {
-        guard let u = try? NSKeyedUnarchiver(forReadingFrom: data) else { return [] }
-        u.requiresSecureCoding = false   // Apple's own file format: NSDictionary/NSArray/NSData/NSUUID only
-        let root = u.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? [String: Any]
+        // Secure decode with an allow-list: a planted archive must not instantiate arbitrary classes.
+        let allowed: [AnyClass] = [NSDictionary.self, NSArray.self, NSData.self, NSString.self,
+                                   NSNumber.self, NSUUID.self, NSDate.self, NSURL.self]
+        let root = (try? NSKeyedUnarchiver.unarchivedObject(ofClasses: allowed, from: data)) as? [String: Any]
         return (root?["items"] as? [[String: Any]] ?? []).compactMap { item in
             guard let bookmark = item["Bookmark"] as? Data else { return nil }
             var stale = false

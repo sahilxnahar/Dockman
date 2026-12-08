@@ -56,7 +56,13 @@ final class HoverLabel {
         field.lineBreakMode = .byTruncatingTail          // very long names end in "…"
         let size = NSSize(width: min(ceil(field.intrinsicContentSize.width) + 20, 420), height: ceil(pt * 1.85))
         let r = window.convertToScreen(view.convert(view.bounds, to: nil))
-        let gap: CGFloat = 8
+        // Clear the icon's peak magnification, not its resting edge (the live frame moves with the cursor).
+        // Keyboard focus (⌃⌥0) never magnifies the icon, so its label sits at the resting edge.
+        let dock = sequence(first: view, next: \.superview).lazy.compactMap { $0 as? DockContentView }.first
+            .flatMap { $0.keyboardIndex == nil ? $0 : nil }
+        let reach = (view as? DockItemCell).flatMap { cell in dock.map {
+            Magnifier.headroom(iconSize: cell.iconSize, enabled: cell.magnificationEnabled, maxScale: $0.magnifyScale) } } ?? 0
+        let gap: CGFloat = 8 + reach
         var origin: NSPoint
         switch edge {
         case .bottom: origin = NSPoint(x: r.midX - size.width / 2, y: r.maxY + gap)

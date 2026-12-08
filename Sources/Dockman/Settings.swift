@@ -57,10 +57,13 @@ struct SettingsRootView: View {
             .searchable(text: $tab.query, placement: .sidebar, prompt: "Search settings")
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
             .toolbar {
-                Button {
-                    controller.newDockHere()
+                Menu {
+                    Button("New Left Dock") { controller.newDock(on: .left) }
+                    Button("New Right Dock") { controller.newDock(on: .right) }
+                    Divider()
+                    Button("New Dock on Current Desktop") { controller.newDockHere() }
                 } label: { Image(systemName: "plus") }
-                .help("Add a dock on the current desktop")
+                .help("Add a dock: on the left or right edge of every desktop, or on this desktop")
             }
         } detail: {
             switch selection {
@@ -181,6 +184,7 @@ struct DockSettingsView: View {
 
                 Section {
                     PlacementPicker(controller: controller, dockID: dockID)
+                        .id(dockID)  // rebuild the NSView so onCommit captures the newly selected Dock
                 } header: {
                     Text("Monitors & Desktops")
                 } footer: {
@@ -390,6 +394,7 @@ private struct ItemRow: View {
             }
             .buttonStyle(.plain)
             .help("Remove from dock")
+            .accessibilityLabel("Remove \(label)")
         }
         .contentShape(Rectangle())
     }
@@ -454,6 +459,7 @@ private struct ContentUnavailableViewCompat: View {
 // MARK: - Hosting window
 
 final class SettingsWindowController {
+    static let identifier = NSUserInterfaceItemIdentifier("dockman.settings")
     private var window: NSWindow?
 
     func show(controller: DockmanController, dockID: UUID? = nil) {
@@ -462,6 +468,7 @@ final class SettingsWindowController {
             let hosting = NSHostingController(rootView: SettingsRootView(controller: controller))
             let w = NSWindow(contentViewController: hosting)
             w.title = "Dockman Settings"
+            w.identifier = SettingsWindowController.identifier
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             w.setContentSize(NSSize(width: 700, height: 540))
             w.isReleasedWhenClosed = false

@@ -7,8 +7,15 @@ extension DockContentView: NSDraggingSource {
     static let dragOffMargin: CGFloat = 40
 
     /// True when a drop nothing accepted at `point` should remove the item.
-    static func dropsOff(at point: NSPoint, dockFrame: NSRect, accepted: NSDragOperation, locked: Bool) -> Bool {
-        accepted.isEmpty && !locked && !dockFrame.insetBy(dx: -dragOffMargin, dy: -dragOffMargin).contains(point)
+    static func dropsOff(at point: NSPoint, dockFrame: NSRect, accepted: NSDragOperation, locked: Bool,
+                         overDock: Bool = false) -> Bool {
+        accepted.isEmpty && !locked && !overDock && !dockFrame.insetBy(dx: -dragOffMargin, dy: -dragOffMargin).contains(point)
+    }
+
+    /// A drop another Dock refused (duplicate, locked) is not "dragged off": the source keeps the item.
+    /// Auto-hidden Docks stay ordered in at alpha 0 but ignore mouse events, so they don't count.
+    static func isOverDock(_ point: NSPoint) -> Bool {
+        NSApp.windows.contains { $0 is DockPanel && $0.isVisible && $0.isOnActiveSpace && !$0.ignoresMouseEvents && $0.frame.contains(point) }
     }
 
     public func draggingSession(_ session: NSDraggingSession,
@@ -19,7 +26,8 @@ extension DockContentView: NSDraggingSource {
 
     public func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
         guard Self.activeDrag?.view === self, let frame = window?.frame else { return }
-        let off = Self.dropsOff(at: screenPoint, dockFrame: frame, accepted: [], locked: locked)
+        let off = Self.dropsOff(at: screenPoint, dockFrame: frame, accepted: [], locked: locked,
+                                overDock: Self.isOverDock(screenPoint))
         session.animatesToStartingPositionsOnCancelOrFail = !off
         (off ? NSCursor.disappearingItem : NSCursor.arrow).set()
     }
@@ -30,7 +38,8 @@ extension DockContentView: NSDraggingSource {
         Self.activeDrag = nil
         NSCursor.arrow.set()
         guard let frame = window?.frame,
-              Self.dropsOff(at: screenPoint, dockFrame: frame, accepted: operation, locked: locked) else { return }
+              Self.dropsOff(at: screenPoint, dockFrame: frame, accepted: operation, locked: locked,
+                            overDock: Self.isOverDock(screenPoint)) else { return }
         // A sync may have shifted the Dock mid-drag: remove what was dragged, not its neighbour.
         let index = items.indices.contains(drag.index) && (drag.item == nil || items[drag.index] == drag.item)
             ? drag.index : drag.item.flatMap { items.firstIndex(of: $0) }

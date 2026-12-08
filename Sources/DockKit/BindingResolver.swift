@@ -80,9 +80,9 @@ public enum BindingResolver {
             return (id, true)
         }
         // 3. Ordinal position within the display's stack (fallback only).
-        if allowOrdinal, let ordinal = ref.ordinalIndex, let display,
-           ordinal >= 0, ordinal < display.spaces.count {
-            return (display.spaces[ordinal].id, false)
+        if allowOrdinal, let ordinal = ref.ordinalIndex, let display {
+            let desktops = display.spaces.filter { $0.type == .user }   // same list the picker saves into
+            if desktops.indices.contains(ordinal) { return (desktops[ordinal].id, false) }
         }
         return nil
     }

@@ -36,6 +36,7 @@ enum WidgetPopovers {
         text.isRichText = false
         text.allowsUndo = true
         let url = DockWidgets.notesURL
+        NotesSaver.live?.flush()   // a just-closed editor may still have unsaved typing
         let saved = try? String(contentsOf: url, encoding: .utf8)
         text.string = saved ?? ""
         text.setAccessibilityLabel("Quick notes")
@@ -60,17 +61,23 @@ enum WidgetPopovers {
 
     /// Remaining events today and tomorrow; click one to open Calendar.
     static func calendar(close: @escaping () -> Void) -> NSView {
-        let events = DockWidgets.upcomingEvents()
         let openCalendar = { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Calendar.app")); close() }
-        let rows: [NSView]
-        if events.isEmpty {
-            rows = [note(EKEventStore.authorizationStatus(for: .event) == .fullAccess
-                         ? "Nothing else scheduled today or tomorrow."
-                         : "Allow Calendar access in System Settings ▸ Privacy & Security ▸ Calendars.")]
-        } else {
-            rows = events.map { e in ActionRow(title: DockWidgets.eventLine(e), help: e.location, action: openCalendar) }
+        let loading = note("Loading…")
+        let view = list(title: "Upcoming", rows: [loading, ActionRow(title: "Open Calendar", symbol: "calendar", action: openCalendar)])
+        // EventKit can take a while on big calendars: open now, fill the rows in when the fetch lands.
+        DockWidgets.upcomingEvents { [weak view] events in
+            guard let stack = view as? NSStackView, let index = stack.arrangedSubviews.firstIndex(of: loading) else { return }
+            let rows: [NSView] = events.isEmpty
+                ? [note(EKEventStore.authorizationStatus(for: .event) == .fullAccess
+                        ? "Nothing else scheduled today or tomorrow."
+                        : "Allow Calendar access in System Settings ▸ Privacy & Security ▸ Calendars.")]
+                : events.map { e in ActionRow(title: e.line, help: e.location, action: openCalendar) }
+            stack.removeArrangedSubview(loading); loading.removeFromSuperview()
+            for (i, row) in rows.enumerated() { stack.insertArrangedSubview(row, at: index + i) }
+            stack.layoutSubtreeIfNeeded()   // the popover was sized for the loading row; grow it to fit
+            (stack.nextResponder as? NSViewController)?.preferredContentSize = stack.fittingSize
         }
-        return list(title: "Upcoming", rows: rows + [ActionRow(title: "Open Calendar", symbol: "calendar", action: openCalendar)])
+        return view
     }
 
     /// Live CPU, memory and network rates, plus a way into Activity Monitor.
@@ -137,22 +144,26 @@ enum WidgetPopovers {
     /// Saves the notes a moment after typing stops (no write per keystroke).
     private final class NotesSaver: NSObject, NSTextViewDelegate {
         static var key = 0
+        static weak var live: NotesSaver?   // the open editor, so a reopen can flush it first
         weak var textView: NSTextView?
         private var pending: DispatchWorkItem?
-        init(textView: NSTextView) { self.textView = textView }
+        private var unsaved: String?   // snapshot taken on change, so it survives the view being freed
+        init(textView: NSTextView) { self.textView = textView; super.init(); Self.live = self }
         func textDidChange(_ notification: Notification) {
+            unsaved = textView?.string ?? ""
             pending?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let text = self?.textView?.string else { return }
-                try? text.write(to: DockWidgets.notesURL, atomically: true, encoding: .utf8)
-            }
+            let work = DispatchWorkItem { [weak self] in self?.flush() }
             pending = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
         }
-        // Flush anything typed in the last moment, when the popover closes.
-        func textDidEndEditing(_ notification: Notification) {
-            pending?.cancel()
-            if let text = textView?.string { try? text.write(to: DockWidgets.notesURL, atomically: true, encoding: .utf8) }
+        func flush() {
+            pending?.cancel(); pending = nil
+            guard let text = unsaved else { return }
+            unsaved = nil
+            try? text.write(to: DockWidgets.notesURL, atomically: true, encoding: .utf8)
         }
+        // Flush anything typed in the last moment, when the popover closes or the editor is freed.
+        func textDidEndEditing(_ notification: Notification) { flush() }
+        deinit { flush() }
     }
 }

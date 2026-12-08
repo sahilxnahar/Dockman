@@ -2,8 +2,20 @@ import AppKit
 import ConfigKit
 import DockKit
 
+/// One undo step: the Docks plus the mode they were shown in, since Replace with no Dock left
+/// falls back to Keep (persistAndReconcile) and undo must put Replace back with them.
+struct UndoSnapshot {
+    var docks: [DockModel]
+    var mode: DockmanMode?
+    var pausedByReplace: [UUID]
+}
+
 // Undo/redo of dock edits and saved profiles.
 extension DockmanController {
+    private var snapshot: UndoSnapshot {
+        UndoSnapshot(docks: config.docks, mode: config.global.mode, pausedByReplace: config.global.pausedByReplace)
+    }
+
     // MARK: - Undo / redo
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -15,26 +27,26 @@ extension DockmanController {
         let now = Date()
         defer { lastUndoRecord = now }
         if coalescing, now.timeIntervalSince(lastUndoRecord) < 1, !undoStack.isEmpty { return }
-        undoStack.append(config.docks)
+        undoStack.append(snapshot)
         if undoStack.count > 40 { undoStack.removeFirst() }
         redoStack.removeAll()
         publishUndo()
     }
     func undo() {
         guard let previous = undoStack.popLast() else { NSSound.beep(); return }
-        redoStack.append(config.docks)
+        redoStack.append(snapshot)
         restore(previous)
     }
     func redo() {
         guard let next = redoStack.popLast() else { NSSound.beep(); return }
-        undoStack.append(config.docks)
+        undoStack.append(snapshot)
         restore(next)
     }
     /// Apply a snapshot, keeping view state that is never recorded (collapsed, float position).
-    private func restore(_ snapshot: [DockModel]) {
+    private func restore(_ snapshot: UndoSnapshot) {
         let before = config.docks
         let current = Dictionary(config.docks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        config.docks = snapshot.map { dock in
+        config.docks = snapshot.docks.map { dock in
             guard let now = current[dock.id] else { return dock }
             var d = dock
             d.behavior.collapsed = now.behavior.collapsed
@@ -42,10 +54,15 @@ extension DockmanController {
             d.appearance.floatY = now.appearance.floatY
             return d
         }
+        config.global.mode = snapshot.mode
+        config.global.pausedByReplace = snapshot.pausedByReplace
         lastUndoRecord = .distantPast
         publishUndo()
         pushMirrorEdits(from: before)
         persistAndReconcile()
+        // Without this a Replace-mode snapshot would leave the restored mirror beside the macOS Dock.
+        if config.global.mode == snapshot.mode { setHideSystemDock(snapshot.mode == .replace) }
+        onStateChanged?()
     }
     func publishUndo() {
         DockUndo.canUndo = canUndo
@@ -66,8 +83,8 @@ extension DockmanController {
                 return d
             }
         }
-        undoStack = undoStack.map(fold)
-        redoStack = redoStack.map(fold)
+        undoStack = undoStack.map { var s = $0; s.docks = fold(s.docks); return s }
+        redoStack = redoStack.map { var s = $0; s.docks = fold(s.docks); return s }
         let profiles = config.profiles.map { Profile(name: $0.name, docks: fold($0.docks)) }
         guard profiles != config.profiles else { return false }
         config.profiles = profiles

@@ -75,7 +75,7 @@ extension DockContentView {
         add(menu, "Rename Folder…", #selector(ctxRenameGroup(_:)), index)
         menu.addItem(.separator())
         for app in apps {
-            let item = add(menu, "Move \(AppGroupIcon.name(app)) Out of Folder", #selector(ctxRemoveFromGroup(_:)), (index, app))
+            let item = add(menu, "Move \(AppGroupIcon.name(app)) Out of Folder", #selector(ctxRemoveFromGroup(_:)), (index, items[index], app))
             item.setAccessibilityHelp("Puts the app back on the Dock, next to this folder")
         }
     }
@@ -84,12 +84,12 @@ extension DockContentView {
     func addToFolderMenu(to menu: NSMenu, index: Int) {
         let sub = NSMenu()
         for (i, item) in items.enumerated() {
-            if case .appGroup(let name, _) = item { add(sub, name, #selector(ctxGroupWith(_:)), (index, i)) }
+            if case .appGroup(let name, _) = item { add(sub, name, #selector(ctxGroupWith(_:)), (index, items[index], i, item)) }
         }
         if !sub.items.isEmpty { sub.addItem(.separator()) }
         for (i, item) in items.enumerated() where i != index {
             if case .app(let path, _) = item, path != items[index].appPath {
-                add(sub, "New Folder with \(AppGroupIcon.name(path))", #selector(ctxGroupWith(_:)), (index, i))
+                add(sub, "New Folder with \(AppGroupIcon.name(path))", #selector(ctxGroupWith(_:)), (index, items[index], i, item))
             }
         }
         guard !sub.items.isEmpty else { return }
@@ -132,12 +132,15 @@ extension DockContentView {
         onItemsChanged?(DockItemOps.renameGroup(items, at: now, to: input.stringValue))
     }
     @objc func ctxRemoveFromGroup(_ sender: NSMenuItem) {
-        guard let (index, app) = sender.representedObject as? (Int, String) else { return }
+        // Re-find the folder: a sync may have reshaped the Dock while the menu was open.
+        guard let (was, group, app) = sender.representedObject as? (Int, DockItem, String),
+              let index = liveIndex(of: group, was: was) else { return }
         DockSound.play(.drop)
         onItemsChanged?(DockItemOps.moveOutOfGroup(items, at: index, app: app))
     }
     @objc func ctxGroupWith(_ sender: NSMenuItem) {
-        guard let (from, onto) = sender.representedObject as? (Int, Int) else { return }
+        guard let (fromWas, fromItem, ontoWas, ontoItem) = sender.representedObject as? (Int, DockItem, Int, DockItem),
+              let from = liveIndex(of: fromItem, was: fromWas), let onto = liveIndex(of: ontoItem, was: ontoWas) else { return }
         onItemsChanged?(DockItemOps.groupApp(items, from: from, onto: onto))
     }
 

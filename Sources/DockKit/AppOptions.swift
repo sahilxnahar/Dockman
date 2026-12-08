@@ -7,27 +7,44 @@ public enum LoginItems {
     /// Login-item paths as last read; refreshed in the background each time a menu opens.
     public private(set) static var cached: Set<String> = []
 
+    private static var refreshing = false   // main thread only
+    private static var generation = 0       // bumped by set(); main thread only
+
+    /// Call on the main thread. Skipped while one is in flight, so a hung System Events can't pile up osascripts.
     public static func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        let started = generation
         DispatchQueue.global(qos: .utility).async {
             let script = """
             tell application "System Events" to set ps to path of every login item
             set AppleScript's text item delimiters to linefeed
             return ps as text
             """
-            guard let out = osascript(script) else { return }
-            let paths = Set(out.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
-                .map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 })
-            DispatchQueue.main.async { cached = paths }
+            let out = osascript(script, timeout: 60)   // may wait on the first Automation prompt
+            DispatchQueue.main.async {
+                refreshing = false
+                // A set() happened meanwhile and its own refresh was skipped: read again (runs again only after another set()).
+                if started != generation { return refresh() }
+                guard let out else { return }
+                cached = Set(out.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 })
+            }
         }
     }
 
     public static func set(_ path: String, on: Bool) {
+        generation += 1
         if on { cached.insert(path) } else { cached.remove(path) }
         let p = quoted(path)
         let script = on
             ? "tell application \"System Events\" to make login item at end with properties {path:\(p), hidden:false}"
             : "tell application \"System Events\" to delete (every login item whose path is \(p))"
-        DispatchQueue.global(qos: .userInitiated).async { _ = osascript(script); refresh() }
+        // 60 s: the first run waits on the Automation consent prompt, which the user may take a while to answer.
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = osascript(script, timeout: 60)
+            DispatchQueue.main.async { generation += 1; refresh() }   // a read started before the write landed re-runs
+        }
     }
 
     /// An AppleScript string literal.
@@ -35,7 +52,7 @@ public enum LoginItems {
         "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    private static func osascript(_ script: String) -> String? {
+    private static func osascript(_ script: String, timeout: Double = 5) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", script]
@@ -43,8 +60,12 @@ public enum LoginItems {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
+        // An unanswered Automation prompt or a hung System Events must not hold this thread forever.
+        let kill = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: kill)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        kill.cancel()
         return process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
     }
 }
@@ -131,13 +152,46 @@ extension DockContentView {
 
 /// Drives the macOS Dock lets you eject: drop one on the Trash, or pick it from the Trash's menu.
 public enum Volumes {
-    /// Mounted volumes that can be ejected or are removable, root volume excluded.
-    public static func ejectable() -> [URL] {
+    public typealias Volume = (url: URL, name: String, icon: NSImage)
+    private static var cached: [Volume] = []   // main thread only
+    private static var observers: [NSObjectProtocol] = []
+    private static let queue = DispatchQueue(label: "dockman.volumes", qos: .utility)   // serial: results land in order
+
+    /// Mounted volumes that can be ejected or are removable, as last scanned. Call on the main thread;
+    /// the first call starts watching mounts and returns [] until the first scan lands.
+    public static func ejectable() -> [Volume] {
+        if observers.isEmpty {
+            let nc = NSWorkspace.shared.notificationCenter
+            observers = [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
+                         NSWorkspace.didRenameVolumeNotification].map {
+                nc.addObserver(forName: $0, object: nil, queue: .main) { _ in refresh() }
+            }
+            refresh()
+        }
+        return cached
+    }
+
+    /// Rescan off the main thread: a stalled network mount can block volume reads for seconds.
+    private static func refresh() {
+        queue.async {
+            let list = scan()
+            DispatchQueue.main.async { cached = list }
+        }
+    }
+
+    /// Mounted volumes that can be ejected or are removable, root volume excluded. Blocking.
+    /// Name and icon are read here too: on a stalled mount they block as long as the scan does.
+    static func scan() -> [Volume] {
         let keys: [URLResourceKey] = [.volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsRootFileSystemKey]
         return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? [])
             .filter { url in
                 guard let v = try? url.resourceValues(forKeys: Set(keys)), v.volumeIsRootFileSystem != true else { return false }
                 return v.volumeIsEjectable == true || v.volumeIsRemovable == true
+            }
+            .map { url in
+                let icon = NSWorkspace.shared.icon(forFile: url.path)
+                icon.size = NSSize(width: 16, height: 16)
+                return (url, FileManager.default.displayName(atPath: url.path), icon)
             }
     }
 
@@ -161,12 +215,10 @@ extension DockContentView {
         let volumes = Volumes.ejectable()
         guard !volumes.isEmpty else { return }
         let sub = NSMenu()
-        for url in volumes {
-            let item = sub.addItem(withTitle: FileManager.default.displayName(atPath: url.path),
-                                   action: #selector(ctxEject(_:)), keyEquivalent: "")
-            item.representedObject = url
-            item.image = NSWorkspace.shared.icon(forFile: url.path)
-            item.image?.size = NSSize(width: 16, height: 16)
+        for v in volumes {   // cached name and icon only: reading them here could stall on a hung mount
+            let item = sub.addItem(withTitle: v.name, action: #selector(ctxEject(_:)), keyEquivalent: "")
+            item.representedObject = v.url
+            item.image = v.icon
             item.target = self
         }
         menu.addItem(withTitle: "Eject", action: nil, keyEquivalent: "").submenu = sub

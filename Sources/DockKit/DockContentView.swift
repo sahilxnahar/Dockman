@@ -83,6 +83,7 @@ public final class DockContentView: NSView {
     private(set) var magnify = false
     private(set) var magnifyScale: CGFloat = CGFloat(Appearance.defaultMagnificationScale)
     var folderPopover: NSPopover?
+    var folderLoad: Int?   // the pending folder request; holds an auto-hiding Dock open until its popover shows
     private var magnifyTracking: NSTrackingArea?
     /// Bar-region pins for `contentHolder`, rebuilt when edge/headroom change.
     private var holderConstraints: [NSLayoutConstraint] = []
@@ -180,7 +181,6 @@ public final class DockContentView: NSView {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         // Reduced-transparency: substitute translucent styles with a solid slab.
         let effective: Appearance.Style = (reduce && (style == .liquidGlass || style == .classic)) ? .solid : style
-
         styleWrapper?.removeFromSuperview()
 
         let tint = tintHex.flatMap { NSColor(hex: $0) }
@@ -300,7 +300,7 @@ public final class DockContentView: NSView {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         minimizedByCell = [:]
         var views: [NSView] = []
-        defer { layoutRows(views) }
+        defer { layoutRows(views); restoreKeyboardFocus() }   // rebuilt cells lose the focus ring
         if collapsed {
             views.append(makeExpandButton())
             return
@@ -437,8 +437,7 @@ public final class DockContentView: NSView {
     }
 
     public override func mouseMoved(with event: NSEvent) {
-        guard magnify else { return }
-        magnify(towardCursor: convert(event.locationInWindow, from: nil))
+        if magnify { magnify(towardCursor: convert(event.locationInWindow, from: nil)) }
     }
 
     public override func mouseExited(with event: NSEvent) {

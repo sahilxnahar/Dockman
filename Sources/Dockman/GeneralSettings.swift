@@ -114,6 +114,11 @@ struct GeneralSettingsView: View {
             UserScriptsSettingsSection()
             NotchShelfSettingsSection()
             Section("Docks") {
+                HStack {
+                    Button("Add Left Dock") { controller.newDock(on: .left) }
+                    Button("Add Right Dock") { controller.newDock(on: .right) }
+                }
+                .help("A vertical dock on that edge of every desktop. Change its apps and screens in its own settings.")
                 Button("Add Dock on Current Desktop") { controller.newDockHere() }
                 Button("Add Copy of the macOS Dock") { controller.newSystemDockCopy() }
                     .help("A dock that mirrors your built-in Dock. Choose which screens it appears on in its settings.")

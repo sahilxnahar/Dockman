@@ -30,7 +30,7 @@ final class P0Tests: XCTestCase {
                                                                      ["write", "x", "it's"]])
         XCTAssertTrue(script.hasPrefix("while /bin/kill -0 4242"))
         XCTAssertTrue(script.contains("= \"1000\" ] || exit 0"))
-        XCTAssertTrue(script.contains("pgrep -x dockman"))
+        XCTAssertTrue(script.contains("pgrep -x dockman); do /bin/ps -o args= -p $p | /usr/bin/grep -q -- --selftest || exit 0; done"))
         XCTAssertTrue(script.contains("/usr/bin/defaults 'write' 'com.apple.dock' 'tilesize' '-float' '61'"))
         XCTAssertTrue(script.contains("'it'\\''s'"))
         XCTAssertTrue(script.hasSuffix("/usr/bin/killall Dock"))

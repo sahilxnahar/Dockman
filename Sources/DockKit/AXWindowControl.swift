@@ -68,14 +68,6 @@ public enum AXWindowControl {
         }
     }
 
-    @discardableResult
-    public static func moveMainWindow(ofPID pid: pid_t, toScreen screen: NSScreen) -> Bool {
-        guard isTrusted else { return false }
-        let appElement = AXUIElementCreateApplication(pid)
-        guard let window = mainWindow(of: appElement) else { return false }
-        return move(window: window, toScreen: screen)
-    }
-
     // MARK: - Pure geometry (unit-tested)
 
     /// Top-left position (AX/CG coordinates) to center a window of `windowSize` on a
@@ -100,32 +92,28 @@ public enum AXWindowControl {
         kAXDialogSubrole as String,
     ]
 
+    // Launch path: "not ready yet" (.cannotComplete) is normal here, so read with a 1 s cap but never rest the app in AXBackoff.
+    private static func read(_ el: AXUIElement, _ attr: String) -> AnyObject? {
+        AXUIElementSetMessagingTimeout(el, 1.0)
+        var v: AnyObject?
+        return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil
+    }
+
     private static func isMovableWindow(_ window: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &value) == .success,
-              let subrole = value as? String else { return true }   // no subrole info → assume real
+        guard let subrole = read(window, kAXSubroleAttribute) as? String else { return true }   // no subrole info → assume real
         return movableSubroles.contains(subrole)
     }
 
     private static func mainWindow(of appElement: AXUIElement) -> AXUIElement? {
         for attribute in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, attribute as CFString, &value) == .success,
-               let v = value, CFGetTypeID(v) == AXUIElementGetTypeID() {
-                let window = (v as! AXUIElement)
-                if isMovableWindow(window) { return window }
-            }
+            if let v = read(appElement, attribute), let window = AppControl.axElement(v),
+               isMovableWindow(window) { return window }
         }
-        var windowsValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-              let windows = windowsValue as? [AXUIElement] else { return nil }
-        return windows.first(where: isMovableWindow)
+        return (read(appElement, kAXWindowsAttribute) as? [AXUIElement])?.first(where: isMovableWindow)
     }
 
     private static func windowSize(_ window: AXUIElement) -> CGSize? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &value) == .success,
-              let v = value, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        guard let v = read(window, kAXSizeAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var size = CGSize.zero
         AXValueGetValue(v as! AXValue, .cgSize, &size)
         return size
@@ -138,16 +126,14 @@ public enum AXWindowControl {
 
     /// True if the window is minimized to the Dock shelf.
     private static func isMinimized(_ window: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value) == .success
-        else { return false }
-        return (value as? Bool) == true
+        (read(window, kAXMinimizedAttribute) as? Bool) == true
     }
 
     @discardableResult
     private static func move(window: AXUIElement, toScreen screen: NSScreen) -> Bool {
         // Restore from the Dock shelf first — repositioning a minimized window
         // succeeds but leaves it invisible, which reads as "nothing happened".
+        AXUIElementSetMessagingTimeout(window, 1.0)   // caps the writes below too
         if isMinimized(window) {
             AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }

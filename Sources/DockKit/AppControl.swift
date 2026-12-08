@@ -14,10 +14,15 @@ public enum AppControl {
         return el
     }
     static func value(_ el: AXUIElement, _ attr: String) -> AnyObject? {
+        var pid: pid_t = 0
+        AXUIElementGetPid(el, &pid)
+        guard !AXBackoff.shared.isResting(pid) else { return nil }   // timed out lately: don't wait on it again
         var v: AnyObject?
         // The timeout is per element (not inherited from the app element), so set it on every read.
         AXUIElementSetMessagingTimeout(el, 1.0)
-        return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil
+        let result = AXUIElementCopyAttributeValue(el, attr as CFString, &v)
+        AXBackoff.shared.record(pid, timedOut: result == .cannotComplete)
+        return result == .success ? v : nil
     }
     static func children(_ el: AXUIElement) -> [AXUIElement] {
         (value(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
@@ -47,6 +52,30 @@ public enum AppControl {
             current = next
         }
         press(current, in: app)
+        return true
+    }
+
+    /// File ▸ "New Window" (or "New Finder Window", "New Document", "New…"): the first File item
+    /// starting with "New", preferring one that names a window. false when there is none.
+    @discardableResult
+    static func newWindow(of app: NSRunningApplication) -> Bool {
+        // Any language: the menu command whose shortcut is plain ⌘N, not a submenu.
+        for (_, top) in topMenus(of: app) {
+            guard let menu = children(top).first else { continue }
+            for item in children(menu) where value(item, kAXMenuItemCmdCharAttribute) as? String == "N"
+                && (value(item, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0) == 0
+                && children(item).isEmpty {
+                press(item, in: app)
+                return true
+            }
+        }
+        guard let file = topMenus(of: app).first(where: { $0.title == "File" })?.element,
+              let menu = children(file).first else { return false }
+        let items = children(menu).compactMap { item in title(item).map { ($0, item) } }
+            .filter { $0.0.hasPrefix("New") }
+        guard let pick = items.first(where: { $0.0.localizedCaseInsensitiveContains("window") && children($0.1).isEmpty })
+                ?? items.first(where: { children($0.1).isEmpty }) else { return false }
+        press(pick.1, in: app)
         return true
     }
 
@@ -153,14 +182,15 @@ public enum AppControl {
 
     // MARK: Windows
 
-    /// The app's standard windows (title + element), front to back.
-    static func windows(of app: NSRunningApplication) -> [(title: String, element: AXUIElement)] {
+    /// The app's standard windows (title + element), front to back; or only its minimised ones.
+    static func windows(of app: NSRunningApplication, minimizedOnly: Bool = false) -> [(title: String, element: AXUIElement)] {
         guard AXIsProcessTrusted() else { return [] }
         let list = (value(element(for: app), kAXWindowsAttribute) as? [AXUIElement]) ?? []
         return list.compactMap { w in
             guard (value(w, kAXSubroleAttribute) as? String) == kAXStandardWindowSubrole as String else { return nil }
             let minimized = (value(w, kAXMinimizedAttribute) as? Bool) ?? false
             let name = title(w) ?? app.localizedName ?? "Window"
+            if minimizedOnly { return minimized ? (name, w) : nil }
             return (minimized ? name + " (minimized)" : name, w)
         }
     }

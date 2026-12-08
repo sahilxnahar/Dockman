@@ -8,6 +8,15 @@ extension DockContentView {
         allCells.filter { $0 is DockItemCell || $0 is NSButton }
     }
 
+    /// Open the `number`th icon (from 1), as a click would. false when there isn't one.
+    @discardableResult
+    public func activateItem(number: Int) -> Bool {
+        let cells = allCells.compactMap { $0 as? DockItemCell }
+        guard number >= 1, number <= cells.count else { return false }
+        cells[number - 1].onActivate?()
+        return true
+    }
+
     public func beginKeyboardFocus() {
         guard !focusableViews.isEmpty else { onKeyboardFocusEnded?(); return }
         keyboardIndex = 0

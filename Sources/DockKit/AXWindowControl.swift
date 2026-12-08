@@ -180,14 +180,39 @@ public enum DockBadges {
     /// Latest snapshot, read by Dock cells when they render.
     public static var current: [String: String] = [:]
 
-    public static func read() -> [String: String] {
+    private static let queue = DispatchQueue(label: "dockman.dock-badges", qos: .utility)
+    /// Main-thread only.
+    private static var reading = false
+
+    /// Read the badges off the main thread (the Dock can stall AX for seconds while it
+    /// restarts) and hand the snapshot back on the main thread. Calls made while a read is
+    /// in flight are dropped, so a hung Dock never piles up work. Call on the main thread.
+    public static func refresh(_ completion: @escaping ([String: String]) -> Void) {
+        guard !reading else { return }
+        reading = true
+        queue.async {
+            let badges = read()
+            DispatchQueue.main.async {
+                reading = false
+                completion(badges)
+            }
+        }
+    }
+
+    /// Blocking read; use `refresh` from the main thread.
+    public static func read(timeout: Float = 0.5) -> [String: String] {
         guard AXIsProcessTrusted(),
               let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
         else { return [:] }
+        let app = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, timeout)
         var out: [String: String] = [:]
-        for list in children(AXUIElementCreateApplication(dock.processIdentifier))
-        where string(list, kAXRoleAttribute) == kAXListRole {
+        for list in children(app) {
+            // The messaging timeout is per element, so set it on each one read.
+            AXUIElementSetMessagingTimeout(list, timeout)
+            guard string(list, kAXRoleAttribute) == kAXListRole else { continue }
             for item in children(list) {
+                AXUIElementSetMessagingTimeout(item, timeout)
                 guard let badge = string(item, "AXStatusLabel"), !badge.isEmpty,
                       let url = value(item, kAXURLAttribute) as? URL else { continue }
                 out[url.standardizedFileURL.path] = badge

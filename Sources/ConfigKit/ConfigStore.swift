@@ -18,9 +18,12 @@ public final class ConfigStore {
     /// Loads config (migrated forward), falling back to the backup then to `.empty`.
     public func load() -> Config {
         let decoder = JSONDecoder()
-        if let data = try? Data(contentsOf: fileURL),
-           let config = try? decoder.decode(Config.self, from: data) {
-            return Self.migrate(config)
+        if let data = try? Data(contentsOf: fileURL) {
+            if let config = try? decoder.decode(Config.self, from: data) { return Self.migrate(config) }
+            // Unreadable (e.g. written by a newer version): set it aside, never delete it,
+            // so the next save can't copy it over the good backup or overwrite it.
+            let stamp = Int(Date().timeIntervalSince1970)
+            try? FileManager.default.moveItem(at: fileURL, to: fileURL.appendingPathExtension("unreadable-\(stamp)"))
         }
         if let data = try? Data(contentsOf: backupURL),
            let config = try? decoder.decode(Config.self, from: data) {

@@ -5,6 +5,7 @@ import ConfigKit
 extension DockmanController {
     func setFocusModes(_ id: UUID, _ names: [String]) { mutate(id) { $0.focusModes = names } }
     func setRevealDelay(_ id: UUID, _ s: Double) { mutate(id) { $0.behavior.revealDelay = s } }
+    func setHiding(_ id: UUID, _ change: (inout HidePrefs) -> Void) { mutate(id) { change(&$0.behavior.hiding) } }
     func setCollapsed(_ id: UUID, _ on: Bool) { mutate(id) { $0.behavior.collapsed = on } }
     func setAlignment(_ id: UUID, _ a: Appearance.Alignment) { mutate(id) { $0.appearance.alignment = a } }
     func setHoverEffect(_ id: UUID, _ e: Appearance.HoverEffect) { mutate(id) { $0.appearance.hoverEffect = e } }

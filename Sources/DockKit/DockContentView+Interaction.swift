@@ -18,7 +18,6 @@ extension DockContentView {
     func showContextMenu(for cell: DockItemCell, event: NSEvent) {
         let menu = NSMenu()
         let isZone = cell.modelIndex == nil
-
         switch cell.item {
         case .action:
             menu.addItem(withTitle: "Run", action: #selector(ctxOpen(_:)), keyEquivalent: "").representedObject = cell
@@ -28,13 +27,25 @@ extension DockContentView {
         if cell.item.path != nil {
             menu.addItem(withTitle: "Show in Finder", action: #selector(ctxReveal(_:)), keyEquivalent: "").representedObject = cell
         }
+        if let rename = renameMenuItem(for: cell) { menu.addItem(rename) }
+        if case .app = cell.item, let appPath = cell.item.appPath { addOptions(to: menu, appPath: appPath) }
+        if case .folder(_, _, let style) = cell.item, let index = cell.modelIndex {
+            addFolderOptions(to: menu, style: style, index: index)
+        }
+        if case .appGroup(_, let apps) = cell.item, let index = cell.modelIndex { addGroupSection(to: menu, apps: apps, index: index) }
+        if case .app = cell.item, let index = cell.modelIndex, !locked { addToFolderMenu(to: menu, index: index) }
+        addCreateItems(to: menu, cell: cell)
         if cell.item == .widget(.shelf) {
             menu.addItem(withTitle: "Clear Shelf", action: #selector(ctxClearShelf), keyEquivalent: "")
         }
+        if cell.item == .widget(.trash) { addEjectMenu(to: menu) }
         if let app = Self.runningApp(for: cell.item), let appPath = cell.item.appPath {
             menu.addItem(.separator())
             addAppSection(to: menu, app: app, appPath: appPath)
             menu.addItem(.separator())
+            if AppExpose.isAvailable {
+                menu.addItem(withTitle: "Show All Windows", action: #selector(ctxShowAllWindows(_:)), keyEquivalent: "").representedObject = app
+            }
             menu.addItem(withTitle: app.isHidden ? "Unhide" : "Hide", action: #selector(ctxHide(_:)), keyEquivalent: "").representedObject = app
             // Holding Option turns Quit into Force Quit, like the system Dock.
             let force = NSEvent.modifierFlags.contains(.option)
@@ -85,6 +96,33 @@ extension DockContentView {
         NSMenu.popUpContextMenu(menu, with: event, for: cell)
     }
 
+    /// The macOS Dock's folder options: "Sort by" and "Display as".
+    private func addFolderOptions(to menu: NSMenu, style: FolderStyle, index: Int) {
+        let sorts: [(FolderStyle.Sort, String)] = [(.name, "Name"), (.dateAdded, "Date Added"),
+            (.dateModified, "Date Modified"), (.dateCreated, "Date Created"), (.kind, "Kind")]
+        let views: [(FolderStyle.View, String)] = [(.automatic, "Automatic"), (.fan, "Fan"), (.grid, "Grid"), (.list, "List")]
+        func submenu(_ title: String, _ options: [(String, FolderStyle)]) {
+            let sub = NSMenu()
+            for (name, option) in options {
+                let item = sub.addItem(withTitle: name, action: #selector(ctxFolderStyle(_:)), keyEquivalent: "")
+                item.representedObject = (index, option) as (Int, FolderStyle)
+                item.state = option == style ? .on : .off
+                item.target = self
+            }
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+        }
+        menu.addItem(.separator())
+        submenu("Sort by", sorts.map { ($1, FolderStyle(view: style.view, sort: $0)) })
+        submenu("Display as", views.map { ($1, FolderStyle(view: $0, sort: style.sort)) })
+    }
+    @objc func ctxFolderStyle(_ sender: NSMenuItem) {
+        guard let (index, style) = sender.representedObject as? (Int, FolderStyle), !locked,
+              items.indices.contains(index), case .folder(let path, let label, _) = items[index] else { return }
+        var new = items
+        new[index] = .folder(path: path, label: label, style: style)
+        onItemsChanged?(new)
+    }
+
     @objc func ctxOpen(_ sender: NSMenuItem) {
         guard let cell = sender.representedObject as? DockItemCell else { return }
         activate(item: cell.item, from: cell)
@@ -126,7 +164,6 @@ extension DockContentView {
         }
         menu.addItem(withTitle: "Screenshot Window", action: #selector(ctxScreenshot(_:)), keyEquivalent: "").representedObject = app
     }
-
     /// Per-app settings shared by every dock: name, click behaviour, badge.
     private func customizeMenu(appPath: String) -> NSMenu {
         let prefs = appPrefs[appPath] ?? AppPrefs()
@@ -264,7 +301,13 @@ extension DockContentView {
     }
     @objc func ctxKeep(_ sender: NSMenuItem) {
         guard let cell = sender.representedObject as? DockItemCell else { return }
-        onItemsChanged?(DockItemOps.insert(items, [cell.item], at: items.count))
+        // Zone cells may carry a window title as their label (minimised windows); pin the plain app, once.
+        var item = cell.item
+        if let path = item.appPath {
+            guard !DockItemOps.pinnedAppPaths(items).contains(path) else { return }   // app folders too
+            item = .app(bundlePath: path, label: nil)
+        }
+        onItemsChanged?(DockItemOps.insert(items, [item], at: items.count))
     }
     @objc func ctxAddSeparator(_ sender: NSMenuItem) {
         guard let cell = sender.representedObject as? DockItemCell, let index = cell.modelIndex else { return }
@@ -289,8 +332,11 @@ extension DockContentView {
     /// Shared drag entry for icons and gap cells — both ride the same
     /// internal-pasteboard reorder flow.
     func beginReorderDrag(view: NSView, modelIndex: Int, event: NSEvent) {
+        let token = UUID().uuidString
+        Self.activeDrag = ActiveDrag(token: token, view: self, index: modelIndex,
+                                     item: items.indices.contains(modelIndex) ? items[modelIndex] : nil)
         let pbItem = NSPasteboardItem()
-        pbItem.setString(String(modelIndex), forType: Self.internalType)
+        pbItem.setString("\(token):\(modelIndex)", forType: Self.internalType)
         let dragItem = NSDraggingItem(pasteboardWriter: pbItem)
         let snapshot = view.bitmapImageRepForCachingDisplay(in: view.bounds)
         if let snapshot { view.cacheDisplay(in: view.bounds, to: snapshot) }
@@ -299,21 +345,51 @@ extension DockContentView {
         beginDraggingSession(with: [dragItem], event: event, source: self)
     }
 
-    public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dragOperation(sender)
+    /// The Dock icon being dragged. The pasteboard names it by token, so a drop knows which
+    /// Dock it came from (an index alone would point at the wrong item in another Dock).
+    struct ActiveDrag {
+        let token: String
+        weak var view: DockContentView?
+        let index: Int
+        /// What was dragged, so a sync that shifts the Dock mid-drag can't make it act on a neighbour.
+        let item: DockItem?
     }
+    static var activeDrag: ActiveDrag?
+
+    /// "token:index" → its parts; nil for anything else.
+    static func parseDragToken(_ s: String) -> (token: String, index: Int)? {
+        guard let colon = s.lastIndex(of: ":"), let index = Int(s[s.index(after: colon)...]) else { return nil }
+        let token = String(s[..<colon])
+        return token.isEmpty ? nil : (token, index)
+    }
+
+    /// The Dock and index the pasteboard's internal drag came from, if it is still live.
+    func dragSource(_ pb: NSPasteboard) -> (view: DockContentView, index: Int)? {
+        guard let s = pb.string(forType: Self.internalType), let parsed = Self.parseDragToken(s),
+              let drag = Self.activeDrag, drag.token == parsed.token, let view = drag.view else { return nil }
+        if view.items.indices.contains(parsed.index), drag.item == nil || view.items[parsed.index] == drag.item {
+            return (view, parsed.index)
+        }
+        guard let item = drag.item, let moved = view.items.firstIndex(of: item) else { return nil }
+        return (view, moved)
+    }
+
+    public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
     public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dragOperation(sender)
+        windowDropOperation(sender) ?? dragOperation(sender)
     }
     public override func draggingExited(_ sender: NSDraggingInfo?) {
+        clearWindowDrop()
         for case let cell as DockItemCell in allCells where Self.isDropTarget(cell.item) {
             cell.setDropHighlight(false)
         }
+        Self.groupHover = nil
     }
 
     static func isDropTarget(_ item: DockItem) -> Bool {
         if case .app = item { return true }
-        return item == .widget(.trash) || item == .widget(.shelf)
+        if case .appGroup = item { return true }
+        return item == .widget(.trash) || item == .widget(.shelf) || item == .widget(.fileActions)
     }
 
     /// The app icon under `point`, for "drop a file on an app to open it with that app".
@@ -343,14 +419,20 @@ extension DockContentView {
             return .copy
         }
         if over?.item == .widget(.shelf), !isInternal { return .link }
-        return sender.draggingPasteboard.types?.contains(Self.internalType) == true ? .move : .copy
+        guard isInternal else { return .copy }
+        guard let source = dragSource(sender.draggingPasteboard) else { return [] }
+        if source.view === self, !locked, groupHoldArmed(at: convert(sender.draggingLocation, from: nil), from: source.index) {
+            return .move
+        }
+        return source.view === self ? .move : (locked ? [] : .copy)
     }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let handled = performWindowDrop(sender) { return handled }
         let pb = sender.draggingPasteboard
         let drop = convert(sender.draggingLocation, from: nil)
         let target = insertionIndex(at: drop)
-
+        if performFileActionsDrop(pb, at: drop) { return true }
         if let shelf = dropTarget(at: drop), shelf.item == .widget(.shelf),
            !(pb.types?.contains(Self.internalType) ?? false),
            let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
@@ -361,14 +443,28 @@ extension DockContentView {
         }
         if let trash = dropTarget(at: drop), trash.item == .widget(.trash) {
             trash.setDropHighlight(false)
-            if let s = pb.string(forType: Self.internalType), let from = Int(s) {
-                // Dragging a Dock item onto the Trash removes it from the Dock (never deletes the file).
-                if from != trash.modelIndex { DockSound.play(.remove); onItemsChanged?(DockItemOps.removeAt(items, from)) }
+            if pb.types?.contains(Self.internalType) == true {
+                // A Dock item onto the Trash leaves the Dock it came from (never deletes the file).
+                guard let (source, from) = dragSource(pb) else { return false }
+                if source !== self || from != trash.modelIndex {
+                    DockSound.play(.remove)
+                    source.onItemsChanged?(DockItemOps.removeAt(source.items, from))
+                }
+                return true
+            }
+            // A parked Shelf entry: drop the link only, never the original it points to.
+            if let link = pb.string(forType: FolderStackView.shelfLinkType), DockWidgets.isShelfLink(link) {
+                DockSound.play(.remove)
+                try? FileManager.default.removeItem(atPath: link)
                 return true
             }
             guard let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty else { return false }
             DockSound.play(.remove)
-            NSWorkspace.shared.recycle(urls) { _, _ in DispatchQueue.main.async { trash.reloadIcon() } }
+            // A drive dropped on the Trash is ejected, as in the macOS Dock; everything else is binned.
+            let drives = urls.filter(Volumes.isVolumeRoot)
+            drives.forEach(Volumes.eject)
+            let files = urls.filter { !drives.contains($0) }
+            if !files.isEmpty { NSWorkspace.shared.recycle(files) { _, _ in DispatchQueue.main.async { trash.reloadIcon() } } }
             return true
         }
 
@@ -379,15 +475,23 @@ extension DockContentView {
                                     configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
             return true
         }
-        if let s = pb.string(forType: Self.internalType), let from = Int(s) {
-            guard !locked else { return false }
-            onItemsChanged?(DockItemOps.reorder(items, from: from, to: target))
+        if pb.types?.contains(Self.internalType) == true {
+            guard !locked, let (source, from) = dragSource(pb) else { return false }
+            if source === self {
+                if performGroupDrop(at: drop, from: from) { return true }
+                onItemsChanged?(DockItemOps.reorder(items, from: from, to: target))
+            } else {
+                // Into another Dock: a copy, like dragging a file in. The original Dock keeps it.
+                let item = source.items[from]
+                guard !items.contains(item) else { return false }
+                DockSound.play(.drop)
+                onItemsChanged?(DockItemOps.insert(items, [item], at: target))
+            }
             return true
         }
         if let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
-            let newItems = urls.map { DockItemOps.item(forDroppedPath: $0.path) }
             DockSound.play(.drop)
-            onItemsChanged?(DockItemOps.insert(items, newItems, at: target))
+            onItemsChanged?(itemsAfterDropping(urls, at: drop, index: target))
             return true
         }
         return false

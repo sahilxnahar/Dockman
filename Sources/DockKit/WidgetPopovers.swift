@@ -73,6 +73,14 @@ enum WidgetPopovers {
         return list(title: "Upcoming", rows: rows + [ActionRow(title: "Open Calendar", symbol: "calendar", action: openCalendar)])
     }
 
+    /// Live CPU, memory and network rates, plus a way into Activity Monitor.
+    static func systemStats(close: @escaping () -> Void) -> NSView {
+        let rows: [NSView] = (0..<3).map { i in SystemStats.LiveLabel { SystemStats.popoverLines()[i] } }
+        return list(title: "System", rows: rows + [ActionRow(title: "Open Activity Monitor", symbol: "waveform.path.ecg") {
+            SystemStats.openActivityMonitor(); close()
+        }])
+    }
+
     // MARK: Building blocks
 
     private static func list(title: String, rows: [NSView]) -> NSView {

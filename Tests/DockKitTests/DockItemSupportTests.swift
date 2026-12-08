@@ -62,6 +62,8 @@ final class DockItemSupportTests: XCTestCase {
         XCTAssertEqual(DockmanURL.parse(URL(string: "dockman://toggle?dock=Dev")!), .toggle(dock: "Dev"))
         XCTAssertEqual(DockmanURL.parse(URL(string: "dockman://pin?dock=My%20Dock")!), .pin(dock: "My Dock"))
         XCTAssertEqual(DockmanURL.parse(URL(string: "dockman://show?dock=A")!), .show(dock: "A"))
+        XCTAssertEqual(DockmanURL.parse(URL(string: "dockman://settings")!), .settings(dock: nil))
+        XCTAssertEqual(DockmanURL.parse(URL(string: "dockman://settings?dock=Dev")!), .settings(dock: "Dev"))
         XCTAssertNil(DockmanURL.parse(URL(string: "dockman://toggle")!))            // no dock
         XCTAssertNil(DockmanURL.parse(URL(string: "dockman://bogus?dock=A")!))      // bad command
         XCTAssertNil(DockmanURL.parse(URL(string: "https://toggle?dock=A")!))       // wrong scheme

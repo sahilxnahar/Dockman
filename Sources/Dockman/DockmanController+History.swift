@@ -32,6 +32,7 @@ extension DockmanController {
     }
     /// Apply a snapshot, keeping view state that is never recorded (collapsed, float position).
     private func restore(_ snapshot: [DockModel]) {
+        let before = config.docks
         let current = Dictionary(config.docks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         config.docks = snapshot.map { dock in
             guard let now = current[dock.id] else { return dock }
@@ -43,6 +44,7 @@ extension DockmanController {
         }
         lastUndoRecord = .distantPast
         publishUndo()
+        pushMirrorEdits(from: before)
         persistAndReconcile()
     }
     func publishUndo() {
@@ -50,6 +52,26 @@ extension DockmanController {
         DockUndo.canRedo = canRedo
         DockUndo.undo = { [weak self] in self?.undo() }
         DockUndo.redo = { [weak self] in self?.redo() }
+    }
+
+    /// Bring every saved synced Dock (undo, redo, profiles) up to date with apps pinned or
+    /// unpinned in the macOS Dock outside Dockman. True when profiles changed (they are saved).
+    func foldOutsideAppChanges(added: [String], removed: Set<String>) -> Bool {
+        guard !added.isEmpty || !removed.isEmpty else { return false }
+        func fold(_ docks: [DockModel]) -> [DockModel] {
+            docks.map { dock in
+                guard dock.mirrorsSystemDock else { return dock }
+                var d = dock
+                d.items = MacDockPrefs.applyExternal(d.items, added: added, removed: removed)
+                return d
+            }
+        }
+        undoStack = undoStack.map(fold)
+        redoStack = redoStack.map(fold)
+        let profiles = config.profiles.map { Profile(name: $0.name, docks: fold($0.docks)) }
+        guard profiles != config.profiles else { return false }
+        config.profiles = profiles
+        return true
     }
 
     // MARK: - Profiles
@@ -65,7 +87,9 @@ extension DockmanController {
     func switchToProfile(_ name: String) {
         guard let profile = config.profiles.first(where: { $0.name == name }) else { return }
         recordUndo()                        // switching is undoable
+        let before = config.docks
         config.docks = profile.docks
+        pushMirrorEdits(from: before)
         persistAndReconcile()
     }
     func deleteProfile(_ name: String) {

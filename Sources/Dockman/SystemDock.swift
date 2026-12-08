@@ -1,28 +1,109 @@
 import AppKit
 import ConfigKit
+import DockKit
 
 /// Hides/restores the built-in macOS Dock via its documented `autohide` preference
-/// (docs/05 R-17). We remember the prior value so restore is exact, and a failsafe
-/// "Restore System Dock" path is always available.
+/// (docs/05 R-17). The user's own settings are saved so restore is exact; quit, the quit
+/// signal, the menu's "Bring Back the macOS Dock" and a launch-time check all restore it.
 enum SystemDock {
     /// The system Dock's current autohide setting.
     static var autohide: Bool {
         UserDefaults(suiteName: "com.apple.dock")?.bool(forKey: "autohide") ?? false
     }
 
-    /// Hide the Dock far off-screen (autohide + a huge reveal delay so it never peeks).
-    static func hide() {
-        defaultsWrite(["write", "com.apple.dock", "autohide", "-bool", "true"])
-        defaultsWrite(["write", "com.apple.dock", "autohide-delay", "-float", "1000"])
+    /// The macOS Dock's side, icon size and magnification, so a mirror Dock can match it.
+    static var layout: (edge: Appearance.Edge, iconSize: Double, magnification: Bool, magnificationScale: Double) {
+        let d = UserDefaults(suiteName: "com.apple.dock")
+        let edge: Appearance.Edge
+        switch d?.string(forKey: "orientation") {
+        case "left": edge = .left
+        case "right": edge = .right
+        default: edge = .bottom
+        }
+        // While hidden the Dock is shrunk, so read the size it had before.
+        let tile = saved?.tilesize ?? (looksHiddenByDockman ? recovered(priorAutohide: false).tilesize : nil)
+            ?? (d?.object(forKey: "tilesize") as? Double) ?? 48
+        let large = d?.object(forKey: "largesize") as? Double
+        let magnify = saved?.magnification ?? (looksHiddenByDockman ? recovered(priorAutohide: false).magnification : nil)
+            ?? d?.bool(forKey: "magnification") ?? false
+        let size = MacDockPrefs.size(tile: tile, large: large, magnification: magnify)
+        return (edge, size.iconSize, size.magnifies, size.scale)
+    }
+
+    /// Hide the Dock: see `MacDockPrefs.hideArgs`. The user's own settings are saved the
+    /// first time only, so hiding again (every launch in Replace mode) never saves our shrink.
+    static func hide(priorAutohide: Bool) {
+        if saved == nil {
+            let d = UserDefaults(suiteName: "com.apple.dock")
+            if !looksHiddenByDockman {
+                saved = MacDockPrefs.Saved(autohide: d?.bool(forKey: "autohide") ?? false,
+                                           autohideDelay: d?.object(forKey: "autohide-delay") as? Double,
+                                           tilesize: (d?.object(forKey: "tilesize") as? Double) ?? 48,
+                                           magnification: d?.bool(forKey: "magnification") ?? false)
+            } else {
+                // Hidden by an older build that saved nothing: keep the size it never changed.
+                saved = recovered(priorAutohide: priorAutohide)
+            }
+        }
+        MacDockPrefs.hideArgs.forEach(defaultsWrite)
+        restartDock()
+        startCrashWatcher()
+    }
+
+    /// One watcher per run: if Dockman dies without restoring, it puts the Dock back.
+    private static var watcherStarted = false
+    private static func startCrashWatcher() {
+        guard !watcherStarted, let saved else { return }
+        watcherStarted = true
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", MacDockPrefs.watcherScript(pid: getpid(), restore: MacDockPrefs.restoreArgs(saved))]
+        try? process.run()   // not waited on: it outlives Dockman by design
+    }
+
+    /// Put the Dock back exactly as it was. `priorAutohide` is only a fallback for Docks
+    /// hidden by older builds, which saved nothing but that.
+    static func restore(priorAutohide: Bool) {
+        MacDockPrefs.restoreArgs(saved ?? recovered(priorAutohide: priorAutohide)).forEach(defaultsWrite)
+        saved = nil
+        UserDefaults.standard.removeObject(forKey: priorSizeKey)
+        UserDefaults.standard.removeObject(forKey: priorMagnifyKey)
         restartDock()
     }
 
-    /// Restore to `priorAutohide` and remove our reveal-delay override.
-    static func restore(priorAutohide: Bool) {
-        defaultsWrite(["delete", "com.apple.dock", "autohide-delay"])
-        defaultsWrite(["write", "com.apple.dock", "autohide", "-bool", priorAutohide ? "true" : "false"])
-        restartDock()
+    private static func recovered(priorAutohide: Bool) -> MacDockPrefs.Saved {
+        let d = UserDefaults(suiteName: "com.apple.dock")
+        return MacDockPrefs.recovered(liveTile: d?.object(forKey: "tilesize") as? Double,
+                                      liveMagnify: d?.bool(forKey: "magnification") ?? false,
+                                      legacyTile: legacyPriorSize, legacyMagnify: legacyPriorMagnify,
+                                      autohide: priorAutohide)
     }
+
+    /// The Dock still carries Dockman's hide marker (e.g. after a crash or force-quit).
+    static var looksHiddenByDockman: Bool {
+        (UserDefaults(suiteName: "com.apple.dock")?.object(forKey: "autohide-delay") as? Double) == MacDockPrefs.hiddenDelay
+    }
+
+    /// The user's own Dock settings while Dockman has it hidden.
+    static var saved: MacDockPrefs.Saved? {
+        get {
+            UserDefaults.standard.data(forKey: savedKey).flatMap { try? JSONDecoder().decode(MacDockPrefs.Saved.self, from: $0) }
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: savedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+        }
+    }
+
+    private static let savedKey = "savedMacDock"
+    // Written by the previous build; read once so a Dock it hid still comes back right.
+    private static let priorSizeKey = "priorDockTilesize"
+    private static let priorMagnifyKey = "priorDockMagnification"
+    private static var legacyPriorSize: Double? { UserDefaults.standard.object(forKey: priorSizeKey) as? Double }
+    private static var legacyPriorMagnify: Bool? { UserDefaults.standard.object(forKey: priorMagnifyKey) as? Bool }
 
     private static func defaultsWrite(_ args: [String]) {
         run("/usr/bin/defaults", args)
@@ -49,7 +130,7 @@ final class SystemDockMirror {
     /// The macOS Dock's layout as Dockman items: apps, the running-apps zone, folders, Trash.
     static func items() -> [DockItem] {
         CFPreferencesAppSynchronize("com.apple.dock" as CFString)
-        func paths(_ key: String) -> [(path: String, isApp: Bool)] {
+        func paths(_ key: String) -> [(path: String, isApp: Bool, style: FolderStyle)] {
             let tiles = CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) as? [[String: Any]] ?? []
             return tiles.compactMap { tile in
                 guard let data = tile["tile-data"] as? [String: Any],
@@ -58,20 +139,84 @@ final class SystemDockMirror {
                       let url = URL(string: s) ?? URL(fileURLWithPath: s) as URL? else { return nil }
                 let path = url.isFileURL ? url.path : s
                 guard FileManager.default.fileExists(atPath: path) else { return nil }
-                return (path, (tile["tile-type"] as? String) == "file-tile" && path.hasSuffix(".app"))
+                return (path, (tile["tile-type"] as? String) == "file-tile" && path.hasSuffix(".app"),
+                        FolderStyle.macDock(showas: data["showas"] as? Int, arrangement: data["arrangement"] as? Int))
             }
         }
-        var items: [DockItem] = paths("persistent-apps").filter(\.isApp).map { .app(bundlePath: $0.path, label: nil) }
+        // The same parser as the write-back, so both agree on which tiles are apps.
+        let appTiles = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString) as? [[String: Any]] ?? []
+        var items: [DockItem] = appTiles.compactMap(MacDockPrefs.appPath(ofTile:))
+            .filter { FileManager.default.fileExists(atPath: $0) }
+            .map { .app(bundlePath: $0, label: nil) }
         items.append(.runningAppsZone)
         let others = paths("persistent-others")
         if !others.isEmpty { items.append(.separator) }
         for other in others {
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: other.path, isDirectory: &isDir)
-            items.append(isDir.boolValue ? .folder(path: other.path, label: nil, style: .grid) : .file(path: other.path, label: nil))
+            items.append(isDir.boolValue ? .folder(path: other.path, label: nil, style: other.style) : .file(path: other.path, label: nil))
         }
         items.append(.widget(.trash))
         return items
+    }
+
+    /// Folders and files the user removed from the synced Dock (see `MacDockPrefs.merge`).
+    static var removedPaths: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "mirrorRemovedPaths") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: "mirrorRemovedPaths") }
+    }
+
+    /// The macOS Dock's pinned apps as Dockman last read or wrote them, to tell outside changes
+    /// from Dockman's own (see `MacDockPrefs.externalChanges`). Kept across launches for profiles.
+    static var lastKnownApps: [String]? {
+        get { UserDefaults.standard.stringArray(forKey: "mirrorKnownApps") }
+        set { UserDefaults.standard.set(newValue, forKey: "mirrorKnownApps") }
+    }
+
+    /// The macOS Dock's recent apps ("Show suggested and recent apps"; on unless turned off).
+    static func recentApps() -> [String] {
+        let domain = "com.apple.dock" as CFString
+        guard (CFPreferencesCopyAppValue("show-recents" as CFString, domain) as? Bool) ?? true else { return [] }
+        let tiles = CFPreferencesCopyAppValue("recent-apps" as CFString, domain) as? [[String: Any]] ?? []
+        return tiles.compactMap(MacDockPrefs.appPath(ofTile:)).filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    static func pinnedApps(_ items: [DockItem]) -> [String] { MacDockPrefs.pinnedApps(items) }
+
+    /// The macOS Dock's folders and files as Dockman last read or wrote them, so a folder taken
+    /// off the macOS Dock also leaves the synced Dock (see `MacDockPrefs.merge`).
+    static var lastKnownOthers: [String]? {
+        get { UserDefaults.standard.stringArray(forKey: "mirrorKnownOthers") }
+        set { UserDefaults.standard.set(newValue, forKey: "mirrorKnownOthers") }
+    }
+
+    /// Write a mirror Dock's apps, folders and files back to the macOS Dock, so adding,
+    /// removing or reordering them on the Dockman Dock survives the next sync. Existing
+    /// tiles are reused as they are so the Dock keeps their metadata. Only what Dockman
+    /// shows moves; every other tile stays (see `MacDockPrefs.writeBack`).
+    static func writeLayout(apps: [String], others: [String]) {
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let exists = { (path: String) in FileManager.default.fileExists(atPath: path) }
+        // Never write over a list we couldn't read. An empty Dock reads as an empty list, which is fine.
+        if let tiles = CFPreferencesCopyAppValue("persistent-apps" as CFString, domain) as? [[String: Any]] {
+            let updated = MacDockPrefs.writeBack(tiles: tiles, apps: apps, exists: exists)
+            CFPreferencesSetAppValue("persistent-apps" as CFString, updated as CFArray, domain)
+        }
+        if let tiles = CFPreferencesCopyAppValue("persistent-others" as CFString, domain) as? [[String: Any]] {
+            let updated = MacDockPrefs.writeBackOthers(tiles: tiles, paths: others, exists: exists, isDirectory: { path in
+                var dir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
+            })
+            CFPreferencesSetAppValue("persistent-others" as CFString, updated as CFArray, domain)
+        }
+        CFPreferencesAppSynchronize(domain)
+        // The Dock keeps its layout in memory and would write the old one back; restart it
+        // so it loads ours. In Replace mode it is hidden, so nothing visible happens.
+        let killall = Process()
+        killall.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        killall.arguments = ["Dock"]
+        try? killall.run()
     }
 
     func start() {

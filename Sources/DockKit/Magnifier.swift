@@ -20,9 +20,10 @@ public enum Magnifier {
     /// A raised-cosine falloff: smooth at both the peak and the edge of the
     /// influence window, so neighbours ease in rather than stepping.
     public static func scale(distance: CGFloat, stride: CGFloat,
-                             maxScale: CGFloat = Magnifier.maxScale) -> CGFloat {
-        guard stride > 0, maxScale > 1 else { return 1 }
-        let radius = influenceStrides * stride
+                             maxScale: CGFloat = Magnifier.maxScale,
+                             spread: CGFloat = Magnifier.influenceStrides) -> CGFloat {
+        guard stride > 0, maxScale > 1, spread > 0 else { return 1 }
+        let radius = spread * stride
         let d = abs(distance)
         if d >= radius { return 1 }
         // cos ramps 1→0 over [0, radius]; map onto [maxScale, 1].

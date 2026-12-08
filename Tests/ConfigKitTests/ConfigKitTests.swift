@@ -147,4 +147,78 @@ final class ConfigKitTests: XCTestCase {
         try Data("{ not json".utf8).write(to: store.fileURL)
         XCTAssertEqual(store.load().docks.first?.name, "Good")
     }
+
+    func testOlderConfigsGetPreviewsOnAndNoModeYet() throws {
+        let behavior = try JSONDecoder().decode(Behavior.self, from: Data(#"{"autoHide":true}"#.utf8))
+        XCTAssertTrue(behavior.windowPreviews)
+        XCTAssertTrue(behavior.autoHide)
+        let global = try JSONDecoder().decode(GlobalSettings.self, from: Data(#"{"launchAtLogin":false}"#.utf8))
+        XCTAssertNil(global.mode)
+
+        var chosen = GlobalSettings()
+        chosen.mode = .replace
+        let again = try JSONDecoder().decode(GlobalSettings.self, from: JSONEncoder().encode(chosen))
+        XCTAssertEqual(again.mode, .replace)
+    }
+
+    // MARK: Phase A — a bad settings file must not wipe every Dock (docs/10 findings 10, 16)
+
+    func testUnknownModeMeansAskAgainNotLoseEverything() throws {
+        let g = try JSONDecoder().decode(GlobalSettings.self, from: Data(#"{"mode":"fromTheFuture","pausedByReplace":[]}"#.utf8))
+        XCTAssertNil(g.mode)
+        XCTAssertEqual(g.pausedByReplace, [])
+    }
+
+    func testHostileSizesAreClampedAndUnknownEdgesFallBack() throws {
+        let json = #"{"edge":"diagonal","iconSize":1e9,"padding":-5,"backgroundOpacity":7,"cornerRadius":1e300}"#
+        let a = try JSONDecoder().decode(Appearance.self, from: Data(json.utf8))
+        XCTAssertEqual(a.edge, .bottom)
+        XCTAssertEqual(a.iconSize, 256)
+        XCTAssertEqual(a.padding, 0)
+        XCTAssertEqual(a.backgroundOpacity, 1)
+        XCTAssertEqual(a.cornerRadius, 128)
+    }
+
+    func testUnreadableFileIsSetAsideAndTheBackupSurvivesTheNextSave() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(directory: dir)
+        var good = Config()
+        good.docks = [DockModel(name: "Keep me", items: [], binding: .allSpaces)]
+        try store.save(good)
+        try store.save(good)                                   // now config.json and config.json.bak are good
+        try Data("not json".utf8).write(to: store.fileURL)     // the main file goes bad
+
+        let loaded = store.load()
+        XCTAssertEqual(loaded.docks.map(\.name), ["Keep me"])  // came from the backup
+        try store.save(loaded)                                  // must not copy the bad file over the backup
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertTrue(names.contains { $0.hasPrefix("config.json.unreadable-") }, "bad file kept, not deleted")
+        let backup = try JSONDecoder().decode(Config.self, from: Data(contentsOf: store.fileURL.appendingPathExtension("bak")))
+        XCTAssertEqual(backup.docks.map(\.name), ["Keep me"])
+    }
+
+    // MARK: Phase B — folder stacks keep their view and sort order
+
+    func testOldFolderStylesStillLoad() throws {
+        let item = try JSONDecoder().decode(DockItem.self,
+            from: Data(#"{"folder":{"path":"/x","style":"list"}}"#.utf8))
+        XCTAssertEqual(item, .folder(path: "/x", label: nil, style: .list))
+    }
+
+    func testFolderStyleRoundTripsWithSort() throws {
+        let style = FolderStyle(view: .fan, sort: .dateAdded)
+        let back = try JSONDecoder().decode(FolderStyle.self, from: JSONEncoder().encode(style))
+        XCTAssertEqual(back, style)
+        let odd = try JSONDecoder().decode(FolderStyle.self, from: Data(#"{"view":"spiral","sort":"colour"}"#.utf8))
+        XCTAssertEqual(odd, .grid)
+    }
+
+    func testMacDockFolderSettingsMap() {
+        // The Downloads folder as macOS ships it: fan, sorted by date added.
+        XCTAssertEqual(FolderStyle.macDock(showas: 1, arrangement: 2), FolderStyle(view: .fan, sort: .dateAdded))
+        XCTAssertEqual(FolderStyle.macDock(showas: 3, arrangement: 5), FolderStyle(view: .list, sort: .kind))
+        XCTAssertEqual(FolderStyle.macDock(showas: nil, arrangement: nil), FolderStyle(view: .automatic))
+    }
 }

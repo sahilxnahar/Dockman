@@ -1,5 +1,6 @@
 import AppKit
 import ConfigKit
+import DockKit
 
 /// The menu-bar item — Dockman's only always-visible system UI in Phase 1.
 /// Drives all Dock management until the SwiftUI settings window arrives (Phase 4).
@@ -20,6 +21,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { LaunchGrid.shared.warmUp() }
+        DockWidgets.profilesMenu = { [weak self] in self?.makeProfilesMenu() ?? NSMenu() }
+        DockWidgets.activeProfileName = { [weak self] in
+            guard let config = self?.controller.config else { return nil }
+            return config.profiles.first { $0.docks == config.docks }?.name
+        }
     }
 
     // Rebuilt each time the menu opens so it always reflects current state.
@@ -59,6 +66,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let profiles = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
         profiles.submenu = makeProfilesMenu()
         menu.addItem(profiles)
+        addItem(to: menu, title: "Applications Grid", key: "", action: #selector(openAppsGrid))
         menu.addItem(.separator())
         addItem(to: menu, title: "Settings…", key: ",", action: #selector(openSettings))
         addItem(to: menu, title: "Welcome Guide", key: "", action: #selector(showWelcome))
@@ -68,7 +76,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         login.target = self
         login.state = controller.isLoginItemEnabled ? .on : .off
         menu.addItem(login)
+        menu.addItem(BackgroundDimmer.shared.menuItem())
         menu.addItem(.separator())
+        if controller.config.global.mode == .replace {
+            // Always one click away from the normal Dock (switches to Keep my Dock).
+            addItem(to: menu, title: "Bring Back the macOS Dock", key: "", action: #selector(bringBackMacDock))
+        }
+        addItem(to: menu, title: "Copy Diagnostics", key: "", action: #selector(copyDiagnostics))
         addItem(to: menu, title: "Quit Dockman", key: "q", action: #selector(quit))
     }
 
@@ -87,7 +101,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             del.keyEquivalentModifierMask = .option
             sub.addItem(del)
         }
-        if !controller.config.profiles.isEmpty { sub.addItem(.separator()) }
+        if controller.config.profiles.isEmpty {
+            let none = NSMenuItem(title: "No saved profiles", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            sub.addItem(none)
+        }
+        sub.addItem(.separator())
         let save = NSMenuItem(title: "Save Current Docks as Profile…", action: #selector(saveProfile), keyEquivalent: "")
         save.target = self
         sub.addItem(save)
@@ -236,6 +255,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         return sub
     }
 
+    /// For bug reports: versions, permissions and Dock settings, without any file paths.
+    @objc private func copyDiagnostics() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(MainActor.assumeIsolated { Diagnostics.report(controller) }, forType: .string)
+    }
+
+    @objc private func openAppsGrid() {
+        DispatchQueue.main.async { LaunchGrid.shared.show() }   // after the menu has closed
+    }
+
     private func addItem(to menu: NSMenu, title: String, key: String, action: Selector) {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
@@ -299,10 +328,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
     @objc private func newSystemDockCopy() { controller.newSystemDockCopy() }
     @objc private func newDock() { controller.newDockHere() }
+    @objc func bringBackMacDock() { controller.setMode(.addOn) }
+
     @objc func showWelcome() {
-        welcomeWindow.show { [weak self] in self?.openSettings() }
+        welcomeWindow.show(current: controller.config.global.mode,
+                           choose: { [weak self] in self?.controller.setMode($0) },
+                           openSettings: { [weak self] in self?.openSettings() })
     }
-    @objc private func openSettings() { settingsWindow.show(controller: controller) }
+    @objc func openSettings() { showSettings(selecting: nil) }
+    func showSettings(selecting dockID: UUID?) { settingsWindow.show(controller: controller, dockID: dockID) }
     @objc private func toggleLogin() { controller.toggleLaunchAtLogin() }
     @objc private func quit() { NSApp.terminate(nil) }
 }

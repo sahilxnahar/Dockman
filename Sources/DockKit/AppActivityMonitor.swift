@@ -20,6 +20,8 @@ public final class AppActivityMonitor {
             NSWorkspace.didTerminateApplicationNotification,
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
         ] {
             tokens.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.schedule()
@@ -52,7 +54,7 @@ public final class AppActivityMonitor {
                 RunningAppInfo(bundleID: app.bundleIdentifier,
                                bundlePath: app.bundleURL?.path,
                                name: app.localizedName ?? (app.bundleURL?.deletingPathExtension().lastPathComponent ?? "App"),
-                               isActive: app.isActive)
+                               isActive: app.isActive, isHidden: app.isHidden)
             }
     }
 }

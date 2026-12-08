@@ -86,3 +86,7 @@ CLAUDE.local.md
 *.log
 *.tmp
 tmp/
+build-log.txt
+
+# Local credentials (never commit)
+*creds*

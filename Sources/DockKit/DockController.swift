@@ -10,8 +10,8 @@ public final class DockController {
     public private(set) var model: DockModel
     private let spaces: SkyLightSpacesService
 
-    private var windows: [String: DockPanel] = [:]        // displayUUID -> window
-    private var views: [String: DockContentView] = [:]
+    var windows: [String: DockPanel] = [:]        // displayUUID -> window
+    var views: [String: DockContentView] = [:]
 
     /// True when the bound Space(s) no longer exist and the Dock is parked on the
     /// current desktop awaiting a re-pin (docs/05 R-3, AC-4).
@@ -28,20 +28,28 @@ public final class DockController {
     public var onActionCommand: ((DockAction) -> Void)?
     /// Per-app preferences (global, shared by all docks) and their edit callback.
     public var appPrefs: [String: AppPrefs] = [:]
+    /// Displays a frontmost window fills edge to edge (see `CoveredDisplays`).
+    public var coveredDisplays: Set<String> = []
     public var onAppPrefsEdited: ((String, AppPrefs) -> Void)?
 
-    private var lastRunning: [RunningAppInfo] = []
+    private(set) var lastRunning: [RunningAppInfo] = []
 
     // Auto-hide state, per display window.
-    private var revealed: [String: Bool] = [:]
-    private var hideWork: [String: DispatchWorkItem] = [:]
-    private var revealWork: [String: DispatchWorkItem] = [:]
+    var revealed: [String: Bool] = [:]
+    var hideWork: [String: DispatchWorkItem] = [:]
+    var revealWork: [String: DispatchWorkItem] = [:]
+    /// Intellihide: displays where a window is in this Dock's way. Pressure built up at the edge.
+    var overlapped: Set<String> = []
+    /// Attach when touched: displays where a window touches this Dock, so it sits flush.
+    var attached: Set<String> = []
+    var pressure: [String: CGFloat] = [:]
+    /// When a corner last revealed each window: it stays up while the pointer travels to it.
+    var cornerRevealedAt: [String: Date] = [:]
     private var floatSave: DispatchWorkItem?
     private var moveObservers: [String: NSObjectProtocol] = [:]
-    private let hideDelay: TimeInterval = 0.45
 
     /// Floating islands have no edge to hide against, so auto-hide is off for them.
-    private var autoHides: Bool { model.behavior.autoHide && !model.appearance.floating }
+    var autoHides: Bool { model.behavior.autoHide && !model.appearance.floating }
 
     public init(model: DockModel, spaces: SkyLightSpacesService) {
         self.model = model
@@ -58,31 +66,48 @@ public final class DockController {
     public func refreshItems(running: [RunningAppInfo]) {
         lastRunning = running
         for (uuid, view) in views {
-            let maxLen = screen(for: uuid).map { maxLength(forScreenFrame: $0.frame) } ?? .greatestFiniteMagnitude
-            configure(view, maxLength: maxLen)
+            let frame = screen(for: uuid)?.frame
+            configure(view, maxLength: frame.map(maxLength(forScreenFrame:)) ?? .greatestFiniteMagnitude, screenFrame: frame)
         }
         resizeWindowsToFit()
     }
 
-    private func configure(_ view: DockContentView, maxLength maxLen: CGFloat) {
+    private func configure(_ view: DockContentView, maxLength maxLen: CGFloat, screenFrame: NSRect?) {
+        view.taskbar = model.behavior.taskbar
+        view.screenFrame = screenFrame
         view.customIcons = model.customIcons
+        view.itemConditions = model.itemConditions
         view.appPrefs = appPrefs
         view.locked = model.appearance.locked
+        view.magnifySpread = CGFloat(model.behavior.extras.magnifySpread)
+        view.dotPerWindow = model.behavior.extras.dotPerWindow
+        view.middleClick = model.behavior.extras.middleClick
+        view.groupRunningApps = model.behavior.extras.groupRunningApps
+        view.previewTrigger = model.behavior.extras.previewTrigger
+        SmartBadges.setEnabled(model.behavior.extras.smartBadges, for: view)
+        TrackpadGestures.setEnabled(model.behavior.extras.iconSwipes, for: view)
         view.rows = model.appearance.rows
         view.hoverEffect = model.appearance.hoverEffect
+        view.backgroundFill = model.appearance.resolvedFill()
+        view.windowPreviews = model.behavior.windowPreviews
         view.launchEffect = model.appearance.launchEffect
         view.motionSpeed = CGFloat(model.appearance.motionSpeed)
         view.collapsed = model.behavior.collapsed
+        view.recentApps = model.mirrorsSystemDock ? MacDockExtras.recentApps : []
+        view.minimizedWindows = model.mirrorsSystemDock ? MacDockExtras.minimized : []
         view.setAccessibilityLabel("\(model.name) dock")
         // Big targets: never smaller than 64 px.
         let size = DockAccess.prefs.bigTargets ? max(model.appearance.iconSize, 64) : model.appearance.iconSize
-        view.configure(items: model.items, iconSize: CGFloat(size),
+        let fitted = DockFit.iconSize(items: model.items, iconSize: CGFloat(size), maxLength: maxLen,
+                                      rows: model.appearance.rows, padding: CGFloat(model.appearance.padding),
+                                      vertical: model.appearance.edge.isVertical)
+        view.configure(items: model.items, iconSize: fitted,
                        running: lastRunning, vertical: model.appearance.edge.isVertical, maxLength: maxLen,
                        style: model.appearance.style, tintHex: model.appearance.tintHex,
                        edge: model.appearance.edge, magnify: model.appearance.magnification,
                        magnifyScale: CGFloat(model.appearance.magnificationScale),
                        padding: CGFloat(model.appearance.padding),
-                       cornerRadius: CGFloat(model.appearance.cornerRadius),
+                       cornerRadius: attached.contains { isAttached($0) && views[$0] === view } ? 0 : CGFloat(model.appearance.cornerRadius),
                        backgroundOpacity: CGFloat(model.appearance.backgroundOpacity))
     }
 
@@ -95,7 +120,7 @@ public final class DockController {
     private func reconcileImpl(topology: SpacesTopology) {
         guard model.enabled else { teardown(); return }
 
-        let targetScreens = resolveTargetScreens(NSScreen.screens)
+        let targetScreens = resolveTargetScreens(NSScreen.screens, spansDisplays: topology.spansDisplays)
         let targetUUIDs = Set(targetScreens.compactMap(Self.uuid(for:)))
 
         // Drop windows for displays we no longer target.
@@ -105,6 +130,10 @@ public final class DockController {
             windows[uuid] = nil
             moveObservers.removeValue(forKey: uuid).map(NotificationCenter.default.removeObserver)
             views[uuid] = nil
+            // A display unplugged while its Dock was revealed must come back hidden (audit 20).
+            revealed[uuid] = nil
+            hideWork.removeValue(forKey: uuid)?.cancel()
+            revealWork.removeValue(forKey: uuid)?.cancel()
         }
 
         var orphanedThisPass = false
@@ -126,16 +155,18 @@ public final class DockController {
                 views[uuid] = view
             }
 
-            configure(view, maxLength: maxLength(forScreenFrame: screen.frame))
+            configure(view, maxLength: maxLength(forScreenFrame: screen.frame), screenFrame: screen.frame)
             panel.hasShadow = model.appearance.style != .minimal
             let size = view.fittingSize()
-            let revealedFrame = Self.frame(for: model.appearance, size: size, screenFrame: screen.frame)
+            let revealedFrame = Self.frame(for: model.appearance, size: size, screenFrame: screen.frame, attached: isAttached(uuid))
             // Auto-hide fades the window in place (alpha + mouse-transparency) rather
             // than sliding it off-screen — robust across stacked-display layouts where
             // "below the screen" is another display, not empty space.
             panel.setFrame(revealedFrame, display: true)
+            panel.reservesScreenSpace = !model.behavior.autoHide && !model.appearance.floating
             if autoHides {
-                let shown = revealed[uuid] ?? false
+                let shown = revealed[uuid] ?? !hidesWhenIdle(uuid)
+                revealed[uuid] = shown
                 panel.alphaValue = shown ? 1 : 0
                 panel.ignoresMouseEvents = !shown
             } else {
@@ -180,7 +211,7 @@ public final class DockController {
             case .allSpaces:
                 // Visible on every desktop, but hide on fullscreen Spaces unless opted in.
                 let type = currentSpaceInfo(displayUUID: uuid, topology: topology)?.type ?? .unknown
-                if type == .fullscreen && !model.behavior.showOverFullscreen {
+                if (type == .fullscreen || coveredDisplays.contains(uuid)) && !model.behavior.showOverFullscreen {
                     panel.orderOut(nil)
                 } else {
                     panel.orderFrontRegardless()
@@ -201,95 +232,26 @@ public final class DockController {
         revealWork.removeAll()
         moveObservers.values.forEach(NotificationCenter.default.removeObserver)
         moveObservers.removeAll()
-        revealed.removeAll()
+        revealed.removeAll(); overlapped.removeAll(); pressure.removeAll()
         windows.removeAll()
         views.removeAll()
         isOrphaned = false
     }
 
-    // MARK: - Auto-hide
-
-    /// Fed the global cursor location; fades auto-hide windows in/out by edge proximity.
-    public func handleMouseMoved(_ location: NSPoint) {
-        guard model.enabled, autoHides else { return }
-        for (uuid, panel) in windows {
-            guard let screen = screen(for: uuid) else { continue }
-            let revealedFrame = panel.frame   // window stays put; only visibility changes
-            let zone = Self.revealZone(edge: model.appearance.edge, revealed: revealedFrame, screenFrame: screen.frame)
-            if revealed[uuid] == true {
-                // Stay revealed while the cursor is over the Dock (or the edge strip).
-                let keep = revealedFrame.insetBy(dx: -8, dy: -8).union(zone)
-                if keep.contains(location) {
-                    hideWork[uuid]?.cancel(); hideWork[uuid] = nil
-                } else {
-                    scheduleHide(uuid: uuid)
-                }
-            } else if zone.contains(location) {
-                scheduleReveal(uuid: uuid)
-            } else {
-                revealWork[uuid]?.cancel(); revealWork[uuid] = nil   // left the edge before the delay ran out
-            }
-        }
-    }
-
-    private func scheduleReveal(uuid: String) {
-        let delay = model.behavior.revealDelay
-        guard delay > 0 else { reveal(uuid: uuid); return }
-        guard revealWork[uuid] == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
-            self?.revealWork[uuid] = nil
-            self?.reveal(uuid: uuid)
-        }
-        revealWork[uuid] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func reveal(uuid: String) {
-        hideWork[uuid]?.cancel(); hideWork[uuid] = nil
-        guard revealed[uuid] != true, let panel = windows[uuid] else { return }
-        revealed[uuid] = true
-        setVisible(panel, true)
-    }
-
-    private func scheduleHide(uuid: String) {
-        guard revealed[uuid] == true, hideWork[uuid] == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, let panel = self.windows[uuid] else { return }
-            self.hideWork[uuid] = nil
-            guard self.autoHides else { return }
-            self.revealed[uuid] = false
-            self.setVisible(panel, false)
-        }
-        hideWork[uuid] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + hideDelay, execute: work)
-    }
-
-    /// Slide the Dock's contents toward its screen edge while fading. Only the contents
-    /// move — the window itself stays in place, so it never crosses onto another display.
-    private func setVisible(_ panel: NSPanel, _ visible: Bool) {
-        panel.ignoresMouseEvents = !visible
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if let layer = panel.contentView?.layer, !reduceMotion {
-            let hidden = Self.hiddenOffset(edge: model.appearance.edge, size: panel.frame.size)
-            let from = visible ? hidden : CATransform3DIdentity
-            let to = visible ? CATransform3DIdentity : hidden
-            let anim = CABasicAnimation(keyPath: "sublayerTransform")
-            anim.fromValue = NSValue(caTransform3D: from)
-            anim.toValue = NSValue(caTransform3D: to)
-            anim.duration = visible ? 0.22 : 0.28
-            anim.timingFunction = CAMediaTimingFunction(name: visible ? .easeOut : .easeIn)
-            layer.sublayerTransform = to
-            layer.add(anim, forKey: "autohide-slide")
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = visible ? 0.18 : 0.28
-            panel.animator().alphaValue = visible ? 1 : 0
-        }
-    }
-
     // MARK: - Keyboard focus
 
     public var onFocusNextDock: (() -> Void)?
+
+    /// Open icon `number` of this Dock on the screen under the cursor, or (unless `underPointerOnly`)
+    /// on any screen where it shows.
+    @discardableResult
+    public func openItem(number: Int, underPointerOnly: Bool = false) -> Bool {
+        let visible = windows.filter { $0.value.isOnActiveSpace && $0.value.isVisible }
+        let mouse = NSEvent.mouseLocation
+        let here = visible.first(where: { screen(for: $0.key)?.frame.contains(mouse) == true })?.key
+        let uuid = underPointerOnly ? here : here ?? visible.first?.key
+        return uuid.flatMap { views[$0] }?.activateItem(number: number) ?? false
+    }
 
     /// Give this Dock keyboard focus on the screen under the cursor (or any visible one).
     /// Returns false when the Dock isn't showing on the current desktop.
@@ -339,7 +301,7 @@ public final class DockController {
         }
     }
 
-    private func screen(for uuid: String) -> NSScreen? {
+    func screen(for uuid: String) -> NSScreen? {
         NSScreen.screens.first { Self.uuid(for: $0) == uuid }
     }
 
@@ -367,6 +329,13 @@ public final class DockController {
             self.refreshItems(running: self.lastRunning)
         }
         view.onAppPrefsChanged = { [weak self] path, prefs in self?.onAppPrefsEdited?(path, prefs) }
+        view.onItemConditionChanged = { [weak self] key, condition in
+            guard let self else { return }
+            self.model.itemConditions[key] = condition
+            self.model.unreadConditions[key] = nil   // the user's choice replaces a newer build's
+            self.onModelEdited?(self.model)
+            self.refreshItems(running: self.lastRunning)
+        }
         view.onToggleCollapsed = { [weak self] in
             guard let self else { return }
             var edited = self.model
@@ -389,7 +358,8 @@ public final class DockController {
         for (uuid, view) in views {
             guard let panel = windows[uuid],
                   let screen = NSScreen.screens.first(where: { Self.uuid(for: $0) == uuid }) else { continue }
-            panel.setFrame(Self.frame(for: model.appearance, size: view.fittingSize(), screenFrame: screen.frame), display: true)
+            panel.setFrame(Self.frame(for: model.appearance, size: view.fittingSize(), screenFrame: screen.frame,
+                                      attached: isAttached(uuid)), display: true)
         }
     }
 
@@ -418,17 +388,58 @@ public final class DockController {
             if let url = URL(string: action.value) { NSWorkspace.shared.open(url) }
         case .command:
             onActionCommand?(action)
+        case .launchApp:
+            guard action.value.hasSuffix(".app") else { return }   // only ever opens an app bundle
+            let args = action.arguments ?? []
+            let key = TrustedLaunches.fingerprint(action)
+            // A second click brings back the copy this item started instead of starting another.
+            if let running = Self.launchedCopies[key], !running.isTerminated {
+                running.unhide(); running.activate(); return
+            }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.arguments = args
+            configuration.createsNewApplicationInstance = !args.isEmpty   // a running copy would ignore new args
+            configuration.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: action.value),
+                                               configuration: configuration) { app, _ in
+                guard let app, !args.isEmpty else { return }
+                DispatchQueue.main.async { Self.launchedCopies[key] = app }
+            }
         }
     }
 
+    /// App copies started from a `.launchApp` item, keyed by app + arguments.
+    private static var launchedCopies: [String: NSRunningApplication] = [:]
+
     // MARK: - Geometry helpers
 
-    private func resolveTargetScreens(_ screens: [NSScreen]) -> [NSScreen] {
-        if model.binding.displayUUIDs.isEmpty { return screens }
-        return screens.filter { screen in
-            guard let uuid = Self.uuid(for: screen) else { return false }
-            return model.binding.displayUUIDs.contains(uuid)
+    private func resolveTargetScreens(_ screens: [NSScreen], spansDisplays: Bool) -> [NSScreen] {
+        let uuids = screens.map(Self.uuid(for:))
+        return Self.targetScreenIndices(uuids: uuids, binding: model.binding, spansDisplays: spansDisplays,
+                                        mainIndex: NSScreen.main.flatMap { screens.firstIndex(of: $0) })
+            .map { screens[$0] }
+    }
+
+    /// Which displays get a window for this Dock (indices into `uuids`).
+    /// - The user's display filter applies first.
+    /// - A Dock pinned to desktops belongs only on the displays that own them; otherwise
+    ///   every other display parks a duplicate onto the pinned desktop. When displays share
+    ///   Spaces ("Displays have separate Spaces" off) every desktop spans every display.
+    /// - If the owning display is unplugged: one parked Dock on the main screen (or the
+    ///   first allowed one), not one per display.
+    static func targetScreenIndices(uuids: [String?], binding: Binding, spansDisplays: Bool,
+                                    mainIndex: Int?) -> [Int] {
+        var allowed = Array(uuids.indices)
+        if !binding.displayUUIDs.isEmpty {
+            allowed = allowed.filter { uuids[$0].map(binding.displayUUIDs.contains) ?? false }
         }
+        guard binding.mode == .spaces, !spansDisplays else { return allowed }
+        let owners = Set(binding.spaces.compactMap(\.displayUUID))
+        guard !owners.isEmpty else { return allowed }
+        let owning = allowed.filter { uuids[$0].map(owners.contains) ?? false }
+        if !owning.isEmpty { return owning }
+        if let main = mainIndex, allowed.contains(main) { return [main] }
+        return Array(allowed.prefix(1))
     }
 
     public static func uuid(for screen: NSScreen) -> String? {

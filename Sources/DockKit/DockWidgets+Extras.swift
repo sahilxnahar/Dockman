@@ -13,7 +13,7 @@ extension DockWidgets {
     public private(set) static var clipboardHistory: [String] = []
 
     /// macOS posts no clipboard notification, so check the change counter once a second
-    /// (one integer read) — only while a Clipboard widget is on a Dock.
+    /// (one integer read) — only while a Clipboard widget is on an enabled Dock (see syncClipboardWatch).
     static func startClipboardWatch() {
         guard clipboardTimer == nil else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { _ in captureClipboard() }
@@ -21,6 +21,23 @@ extension DockWidgets {
         RunLoop.main.add(timer, forMode: .common)
         clipboardTimer = timer
     }
+
+    /// True while at least one enabled Dock holds a Clipboard widget.
+    public static func clipboardWatchNeeded(docks: [DockModel]) -> Bool {
+        docks.contains { $0.enabled && $0.items.contains(.widget(.clipboard)) }
+    }
+
+    /// Start or stop the clipboard poll to match the docks. Stopping keeps the history,
+    /// so re-adding the widget shows what was copied before it was removed.
+    public static func syncClipboardWatch(docks: [DockModel]) {
+        if clipboardWatchNeeded(docks: docks) { startClipboardWatch(); return }
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
+        // Off means off: nothing copied earlier lingers to reappear if the widget comes back.
+        clipboardHistory.removeAll()
+    }
+
+    static var isClipboardWatching: Bool { clipboardTimer != nil }
 
     private static func captureClipboard() {
         let pb = NSPasteboard.general

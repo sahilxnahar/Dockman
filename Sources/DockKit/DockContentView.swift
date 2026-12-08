@@ -11,6 +11,9 @@ public final class DockContentView: NSView {
     public var onRunAction: ((DockAction) -> Void)?
     /// items changed via add/remove/reorder — persist upstream.
     public var onItemsChanged: (([DockItem]) -> Void)?
+    /// Items shown only while a condition holds (see `DockModel.itemConditions`); user changed one.
+    public var itemConditions: [String: ItemCondition] = [:]
+    public var onItemConditionChanged: ((_ key: String, _ condition: ItemCondition?) -> Void)?
     /// user set (or cleared, nil) a custom icon for the item at `path` — persist upstream.
     public var onCustomIconChanged: ((_ path: String, _ spec: String?) -> Void)?
     /// Per-item icon overrides keyed by path (see `DockModel.customIcons`).
@@ -30,12 +33,23 @@ public final class DockContentView: NSView {
     public var hoverEffect: Appearance.HoverEffect = .grow
     public var launchEffect: Appearance.LaunchEffect = .bounce
     public var motionSpeed: CGFloat = 1
+    public var windowPreviews = true
+    /// Icons or window chips for running apps, and the display this view's window is on.
+    public var taskbar = TaskbarPrefs()
+    public var screenFrame: NSRect?
+    var taskbarOrder: [Int] = []
     /// The row stacks inside `stack` (one per row).
     private var rowStacks: [NSStackView] { stack.arrangedSubviews.compactMap { $0 as? NSStackView } }
     /// Every rendered cell across all rows, in model order.
     var allCells: [NSView] { rowStacks.flatMap(\.arrangedSubviews) }
     /// Layout frozen: no reordering by drag.
     public var locked = false
+    /// Icon widths either side of the pointer that grow when magnifying; dots per window.
+    public var magnifySpread: CGFloat = Magnifier.influenceStrides
+    public var dotPerWindow = false
+    public var middleClick: DockExtras.MiddleClick = .newWindow
+    public var groupRunningApps = false
+    public var previewTrigger: DockExtras.PreviewTrigger = .hover
     /// Click action "Bring Windows Here" for one app, regardless of the dock's setting.
     public var onSummonApp: ((String) -> Void)?
     /// Keyboard navigation state (see DockContentView+Keyboard).
@@ -45,6 +59,7 @@ public final class DockContentView: NSView {
     public var onKeyboardFocusEnded: (() -> Void)?
     public var onFocusNextDock: (() -> Void)?
     var activeAppPath: String?
+    var hiddenAppPaths: Set<String> = []
     private var appliedHighContrast: Bool?
     var scrollAccum: CGFloat = 0
     var lastCycle = Date.distantPast
@@ -54,14 +69,19 @@ public final class DockContentView: NSView {
 
     private let contentHolder = NSView()
     let stack = NSStackView()
-    private var styleWrapper: NSView?
+    private(set) var styleWrapper: NSView?
     private(set) var items: [DockItem] = []
+    /// Shown only on a Dock that stands in for the macOS Dock (see `MacDockExtras`).
+    public var recentApps: [String] = []
+    public var minimizedWindows: [MinimizedWindow] = []
+    /// Which cells are minimised windows, so a click restores the window instead.
+    var minimizedByCell: [ObjectIdentifier: MinimizedWindow] = [:]
     private(set) var iconSize: CGFloat = 52
-    private var padding: CGFloat = CGFloat(Appearance.defaultPadding)
+    private(set) var padding: CGFloat = CGFloat(Appearance.defaultPadding)
     private(set) var vertical = false
     private(set) var edge: Appearance.Edge = .bottom
     private(set) var magnify = false
-    private var magnifyScale: CGFloat = CGFloat(Appearance.defaultMagnificationScale)
+    private(set) var magnifyScale: CGFloat = CGFloat(Appearance.defaultMagnificationScale)
     var folderPopover: NSPopover?
     private var magnifyTracking: NSTrackingArea?
     /// Bar-region pins for `contentHolder`, rebuilt when edge/headroom change.
@@ -74,9 +94,12 @@ public final class DockContentView: NSView {
     private var appliedEdge: Appearance.Edge?
     private var appliedMagnify: Bool?
     private var appliedMagnifyScale: CGFloat?
-    private var cornerRadius = CGFloat(Appearance.defaultCornerRadius)
+    var cornerRadius = CGFloat(Appearance.defaultCornerRadius)
     private var backgroundOpacity: CGFloat = 1
-    private var appliedCorner: CGFloat?
+    var appliedCorner: CGFloat?
+    /// A custom colour, gradient or image drawn instead of the style's slab.
+    public var backgroundFill: Appearance.ResolvedFill?
+    private var appliedFill: Appearance.ResolvedFill?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -110,7 +133,7 @@ public final class DockContentView: NSView {
             stack.centerYAnchor.constraint(equalTo: contentHolder.centerYAnchor),
         ])
         pinToBarRegion(contentHolder, headroom: 0)
-        registerForDraggedTypes([.fileURL, Self.internalType])
+        registerForDraggedTypes([.fileURL, Self.internalType, WindowDrag.type])
         setAccessibilityElement(true)
         setAccessibilityRole(.toolbar)
         setAccessibilityLabel("Dockman dock")
@@ -169,6 +192,9 @@ public final class DockContentView: NSView {
         // touches a magnified icon that has grown past the bar.
         let wrapper: NSView
 
+        if let fill = backgroundFill {
+            wrapper = makeFillView(fill, opaque: reduce || DockAccess.highContrast, radius: radius)
+        } else {
         switch effective {
         case .liquidGlass:
             if #available(macOS 26.0, *) {
@@ -191,10 +217,11 @@ public final class DockContentView: NSView {
         case .minimal:
             wrapper = NSView()
         }
+        }
 
         // High contrast: an outline so the bar's edge is clear on any wallpaper.
         appliedHighContrast = DockAccess.highContrast
-        if DockAccess.highContrast, effective != .minimal {
+        if DockAccess.highContrast, effective != .minimal || backgroundFill != nil {
             wrapper.wantsLayer = true
             wrapper.layer?.borderWidth = 2
             wrapper.layer?.borderColor = NSColor.labelColor.cgColor
@@ -213,6 +240,7 @@ public final class DockContentView: NSView {
         appliedMagnify = magnify
         appliedMagnifyScale = magnifyScale
         appliedCorner = radius
+        appliedFill = backgroundFill
     }
 
     private func makeVisualEffect(radius: CGFloat) -> NSVisualEffectView {
@@ -250,10 +278,11 @@ public final class DockContentView: NSView {
         if style != appliedStyle || tintHex != appliedTint || reduce != appliedReduceTransparency
             || edge != appliedEdge || magnify != appliedMagnify || magnifyScale != appliedMagnifyScale
             || min(cornerRadius, (iconSize + DockItemCell.dotZone + padding * 2) / 2) != appliedCorner
-            || DockAccess.highContrast != appliedHighContrast {
+            || DockAccess.highContrast != appliedHighContrast || backgroundFill != appliedFill {
             applyStyle(style, tintHex: tintHex, headroom: headroom)
         }
-        styleWrapper?.alphaValue = DockAccess.highContrast ? 1 : backgroundOpacity
+        // A see-through custom fill would defeat Reduce Transparency, so it goes opaque too.
+        styleWrapper?.alphaValue = DockAccess.highContrast || (reduce && backgroundFill != nil) ? 1 : backgroundOpacity
         updateTrackingAreas()   // install/tear down the cursor-move area as magnify toggles
 
         // `stack` holds the rows; rows run along the edge, so the stack runs across it.
@@ -269,6 +298,7 @@ public final class DockContentView: NSView {
         }
         renderedCollapsed = collapsed
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        minimizedByCell = [:]
         var views: [NSView] = []
         defer { layoutRows(views) }
         if collapsed {
@@ -278,7 +308,8 @@ public final class DockContentView: NSView {
 
         let runningPaths = Set(running.compactMap { $0.bundlePath })
         activeAppPath = running.first(where: \.isActive)?.bundlePath
-        let pinnedPaths = Set(items.compactMap { $0.appPath })
+        hiddenAppPaths = Set(running.filter(\.isHidden).compactMap(\.bundlePath))
+        let pinnedPaths = DockItemOps.pinnedAppPaths(items)   // apps in folders aren't "running only"
 
         // Budget so the Dock never grows past its display (docs/05 R-7). Pinned items
         // always show; the dynamic running-apps zone fills whatever room is left.
@@ -288,14 +319,15 @@ public final class DockContentView: NSView {
         // its length along the stack axis differs between orientations.
         let cellLen = vertical ? iconSize + DockItemCell.dotZone : iconSize
         var used: CGFloat = 0
+        var reserve: CGFloat = 0
         func wouldFit(_ length: CGFloat) -> Bool {
-            used + (used > 0 ? Self.gap : 0) + length <= budget
+            used + (used > 0 ? Self.gap : 0) + length + reserve <= budget
         }
         func consume(_ length: CGFloat) { used += (used > 0 ? Self.gap : 0) + length }
 
-        for (index, item) in items.enumerated() {
+        for (index, item) in items.enumerated() where !hiddenByCondition(item) {
             switch item {
-            case .app, .file, .folder, .action, .widget:
+            case .app, .file, .folder, .action, .widget, .appGroup:
                 views.append(makeCell(item: item, modelIndex: index, running: runningPaths))
                 consume(cellLen)
             case .separator:
@@ -305,16 +337,47 @@ public final class DockContentView: NSView {
                 views.append(makeGapCell(item: item, modelIndex: index, length: CGFloat(points)))
                 consume(CGFloat(points))
             case .runningAppsZone:
+                // Pinned items after the zone always show, so the zone leaves room for them.
+                reserve = DockFit.tailLength(items.dropFirst(index + 1).filter { !hiddenByCondition($0) }, cellLen: cellLen)
+                defer { reserve = 0 }
                 let zoneApps = RunningZone.apps(running: running, pinnedAppPaths: pinnedPaths)
                 if (!pinnedPaths.isEmpty || !zoneApps.isEmpty), wouldFit(separatorLen) {
                     views.append(makeZoneDivider()); consume(separatorLen)
                 }
-                for app in zoneApps {
+                var iconApps = zoneApps
+                if showsTaskbarChips {
+                    let chips = makeTaskbarChips(zone: zoneApps, available: budget - used - reserve - (used > 0 ? Self.gap : 0))
+                    views += chips.views
+                    if !chips.views.isEmpty { consume(chips.length) }
+                    iconApps = appsWithoutChips(zoneApps, chips: chips.views)
+                }
+                if groupRunningApps {   // one "Open Apps" stack; it vanishes when empty
+                    let paths = OpenAppsStack.members(iconApps)
+                    if !paths.isEmpty, wouldFit(cellLen) { views.append(makeOpenAppsCell(paths)); consume(cellLen) }
+                    iconApps = []
+                }
+                for app in iconApps {
                     guard let path = app.bundlePath else { continue }
                     guard wouldFit(cellLen) else { break }   // stop when out of room
                     let synthetic = DockItem.app(bundlePath: path, label: app.name)
                     let cell = makeCell(item: synthetic, modelIndex: nil, running: runningPaths)
                     cell.isRunning = true
+                    views.append(cell)
+                    consume(cellLen)
+                }
+                // Then, like the macOS Dock: recent apps, and minimised windows.
+                for path in MacDockExtras.recents(recentApps, pinned: pinnedPaths, running: runningPaths) {
+                    guard wouldFit(cellLen) else { break }
+                    views.append(makeCell(item: .app(bundlePath: path, label: nil), modelIndex: nil, running: runningPaths))
+                    consume(cellLen)
+                }
+                for window in minimizedWindows where !showsTaskbarChips {   // chips show them in place
+                    guard wouldFit(cellLen) else { break }
+                    let cell = makeCell(item: .app(bundlePath: window.appPath, label: window.title),
+                                        modelIndex: nil, running: [])
+                    // Its last picture when Dockman saw it on screen, else the dimmed app icon.
+                    if let icon = MacDockExtras.icon(for: window) { cell.thumbnail = icon } else { cell.alphaValue = 0.85 }
+                    minimizedByCell[ObjectIdentifier(cell)] = window
                     views.append(cell)
                     consume(cellLen)
                 }
@@ -390,7 +453,7 @@ public final class DockContentView: NSView {
             let f = cell.convert(cell.bounds, to: self)
             let center = vertical ? f.midY : f.midX
             cell.setMagnification(Magnifier.scale(distance: cursor - center, stride: stride,
-                                                  maxScale: magnifyScale))
+                                                  maxScale: magnifyScale, spread: magnifySpread))
         }
     }
 
@@ -433,12 +496,5 @@ public final class DockContentView: NSView {
             if cursorIsBefore { return index }
         }
         return itemCount
-    }
-}
-
-extension DockContentView: NSDraggingSource {
-    public func draggingSession(_ session: NSDraggingSession,
-                                sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        .move
     }
 }

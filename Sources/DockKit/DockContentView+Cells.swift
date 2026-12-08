@@ -14,17 +14,37 @@ extension DockContentView {
         cell.launchEffect = launchEffect
         cell.motionSpeed = motionSpeed
         if let path = item.path {
+            cell.dotPerWindow = dotPerWindow
+            cell.windowCount = dotPerWindow ? WindowCounts.current[URL(fileURLWithPath: path).standardizedFileURL.path] ?? 0 : 0
             cell.isRunning = running.contains(path)
             cell.isActive = path == activeAppPath
+            cell.isAppHidden = hiddenAppPaths.contains(path)
         }
+        if case .appGroup(_, let apps) = item {
+            AppGroupIcon.configure(cell, apps: apps, running: running, prefs: appPrefs)
+        }
+        if case .folder(let path, _, _) = item { cell.badgeText = DownloadProgress.badge(forFolder: path) }
         if let path = item.appPath, prefs?.showBadge ?? true {
             cell.badgeText = DockBadges.current[URL(fileURLWithPath: path).standardizedFileURL.path]
         }
-        if item.appPath != nil {
-            cell.onScroll = { [weak self] event in self?.cycleWindows(for: item, event: event) }
+        if let path = item.appPath, SmartBadges.isEnabled(for: self) {
+            cell.trackSmartBadge(path: URL(fileURLWithPath: path).standardizedFileURL.path)
+        }
+        if let appPath = item.appPath {
+            cell.onScroll = { [weak self, weak cell] event in
+                guard let self, let cell else { return }
+                self.scrolled(cell: cell, item: item, event: event)
+            }
+            if middleClick != .none {
+                cell.onMiddleClick = { [weak self, weak cell] in
+                    guard let self, let cell else { return }
+                    self.middleClicked(item: item, cell: cell)
+                }
+            }
+            if windowPreviews { installPreviewTrigger(on: cell, item: item, appPath: appPath) }
         }
         cell.onActivate = { [weak self, weak cell] in
-            guard let self, let cell else { return }
+            guard let self, let cell, !self.clickOpensPreview(cell, item: item) else { return }
             self.activate(item: item, from: cell)
         }
         cell.onContextMenu = { [weak self, weak cell] event in
@@ -36,6 +56,17 @@ extension DockContentView {
             self.beginReorderDrag(cell: cell, event: event)
         }
         return cell
+    }
+
+    /// Middle-click an app: a new window, hide, or quit, per Settings. A closed app just opens.
+    func middleClicked(item: DockItem, cell: DockItemCell) {
+        guard let app = Self.runningApp(for: item) else { activate(item: item, from: cell); return }
+        switch middleClick {
+        case .newWindow: if !AppControl.newWindow(of: app) { activate(item: item, from: cell) }
+        case .hide: app.hide()
+        case .quit: app.terminate()
+        case .none: break
+        }
     }
 
     /// Scroll over an app: each notch (or trackpad swipe) brings its next window forward.

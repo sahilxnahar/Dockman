@@ -9,19 +9,28 @@ import DockKit
 /// monitor, and one `DockController` per Dock. Reconciles everything on any
 /// Space/display change (docs/03 §4). Observable so the SwiftUI Settings UI updates.
 final class DockmanController: ObservableObject {
-    let store = ConfigStore()
+    let store: ConfigStore
     @Published var config: Config
     let spaces = SkyLightSpacesService()
     let monitor: SpaceMonitor
     let activity = AppActivityMonitor()
 
-    private var controllers: [UUID: DockController] = [:]
+    private(set) var controllers: [UUID: DockController] = [:]
     private var mouseMonitors: [Any] = []
-    private let hotKeys = HotKeys()
+    var intellihideTimer: Timer?
+    let hotKeys = HotKeys()
     let focus = FocusMonitor()
     private let mirror = SystemDockMirror()
-    private var registeredHotkeys: [Int: UUID] = [:]
-    private var hotkeysRegistered = false
+    var registeredHotkeys: [Int: UUID] = [:]
+    /// The shortcuts last handed to macOS; nil until the first registration.
+    var registeredShortcuts: ShortcutPrefs?
+    var switcherRegistered = false
+    /// True while Settings records a new shortcut, so pressing the old one doesn't fire it.
+    var shortcutsPaused = false
+    /// Shortcuts macOS refused because another app already holds them.
+    var refusedShortcuts: Set<ShortcutPrefs.Name> = []
+    /// App shortcuts macOS refused (taken by another app or by ⌃⌘1–9 "Open Dock item").
+    var refusedAppShortcuts: Set<String> = []
     private var focusedDock: UUID?
     /// Undo/redo history of dock layouts (items, docks added/removed), newest last.
     var undoStack: [[DockModel]] = []
@@ -34,19 +43,18 @@ final class DockmanController: ObservableObject {
     /// Fired after config/topology changes so UI (status item) can refresh.
     var onStateChanged: (() -> Void)?
 
-    init() {
+    /// `store` is swapped only by the self-test, which must never read or write the user's config.
+    init(store: ConfigStore = ConfigStore()) {
+        self.store = store
         config = store.load()
         monitor = SpaceMonitor(service: spaces)
     }
 
     func start() {
-        if config.docks.isEmpty {
-            config.docks = [makeDefaultDock(name: "Dock 1")]
-            try? store.save(config)
-        }
-        monitor.onChange = { [weak self] in self?.reconcileAll() }
+        monitor.onChange = { [weak self] in self?.reconcileAll(); self?.refreshTaskbar() }
         monitor.start()
-        activity.onChange = { [weak self] in self?.refreshActivity() }
+        activity.onChange = { [weak self] in self?.refreshActivity(); self?.refreshTaskbar(); self?.checkCoveredDisplays(); self?.checkIntellihide(); self?.checkWindowCounts() }
+        TaskbarWindows.onChange = { [weak self] in self?.refreshActivity() }
         activity.start()
         frontAppPath = NSWorkspace.shared.frontmostApplication?.bundleURL?.path
         focus.onChange = { [weak self] in self?.reconcileAll() }
@@ -68,17 +76,69 @@ final class DockmanController: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         badgeTimer = timer
         refreshBadges()
+        DownloadProgress.onChange = { [weak self] in self?.refreshActivity() }
+        NotificationCenter.default.addObserver(forName: ConditionMonitor.didChange, object: nil, queue: .main) { [weak self] _ in self?.refreshActivity() }
+        DownloadProgress.start()
+        let minimizedTimer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            self?.refreshMinimized()
+            self?.refreshTaskbar()
+            self?.checkCoveredDisplays()
+            self?.checkWindowCounts()
+            // Granting Accessibility posts nothing, so pick it up here and claim Option-Tab then.
+            if let self, AXIsProcessTrusted() != self.switcherRegistered { self.updateHotkeys() }
+        }
+        minimizedTimer.tolerance = 0.5
+        RunLoop.main.add(minimizedTimer, forMode: .common)
+        self.minimizedTimer = minimizedTimer
+        // A window can't be pictured once minimised, so picture an app's windows as it goes to the background.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] note in
+            guard let self, self.config.docks.contains(where: { $0.mirrorsSystemDock && $0.enabled }),
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MacDockExtras.snapshot(app)
+        }
     }
 
     private var badgeTimer: Timer?
+    private var minimizedTimer: Timer?
+    private var coveredDisplays: Set<String> = []
+
+    /// A game or player filling the screen without macOS full screen posts nothing, so this rides
+    /// app switches and the 2-second timer. Only all-desktops Docks hide there, so only they ask.
+    private func checkCoveredDisplays() {
+        let covered = config.docks.contains { $0.enabled && $0.binding.mode == .allSpaces && !$0.behavior.showOverFullscreen }
+            ? CoveredDisplays.current() : []
+        guard covered != coveredDisplays else { return }
+        coveredDisplays = covered
+        reconcileAll()
+    }
+
+    /// Minimised windows post no workspace notification, so a synced Dock checks for them
+    /// every couple of seconds, off the main thread.
+    private func refreshMinimized() {
+        guard config.docks.contains(where: { $0.mirrorsSystemDock && $0.enabled }) else { return }
+        MacDockExtras.refreshMinimized { [weak self] in self?.refreshActivity() }
+    }
+
+    /// Window titles, focus and minimising post no workspace notification, so taskbar Docks
+    /// also re-read on the same light timer; nothing is read while no taskbar Dock is on.
+    private func refreshTaskbar() {
+        guard config.docks.contains(where: { $0.enabled && $0.behavior.taskbar.show == .taskbar && !$0.appearance.edge.isVertical })
+        else { return }
+        TaskbarWindows.refresh()
+    }
 
     private func refreshBadges() {
+        // Rides this slow timer so the clipboard/condition polls stop soon after their last user leaves.
+        DockWidgets.syncClipboardWatch(docks: config.docks)
+        ConditionMonitor.sync(docks: config.docks)
         guard AXIsProcessTrusted(), config.docks.contains(where: { $0.enabled && ($0.items.contains { $0.appPath != nil } || $0.items.contains(.runningAppsZone)) })
         else { return }
-        let badges = DockBadges.read()
-        guard badges != DockBadges.current else { return }
-        DockBadges.current = badges
-        refreshActivity()
+        DockBadges.refresh { [weak self] badges in
+            guard let self, badges != DockBadges.current else { return }
+            DockBadges.current = badges
+            self.refreshActivity()
+        }
     }
 
     // MARK: - Launch at login (SMAppService)
@@ -117,6 +177,7 @@ final class DockmanController: ObservableObject {
         monitor.stop()
         activity.stop()
         badgeTimer?.invalidate()
+        minimizedTimer?.invalidate()
         focus.stop()
         mirror.stop()
         mouseMonitors.forEach { NSEvent.removeMonitor($0) }
@@ -126,14 +187,15 @@ final class DockmanController: ObservableObject {
     }
 
     /// Running apps changed → update indicators/zone without re-pinning.
-    private func refreshActivity() {
+    func refreshActivity() {
         // App-triggered docks: re-pin only when the frontmost app actually changed.
         let front = NSWorkspace.shared.frontmostApplication
         if front?.bundleIdentifier != Bundle.main.bundleIdentifier, front?.bundleURL?.path != frontAppPath {
             frontAppPath = front?.bundleURL?.path
             if config.docks.contains(where: { !$0.showForApps.isEmpty }) { reconcileAll(); return }
         }
-        DockBadges.current = AXIsProcessTrusted() ? DockBadges.read() : [:]
+        // Render with the last known badges; the async read re-renders only if they changed.
+        if AXIsProcessTrusted() { refreshBadges() } else { DockBadges.current = [:] }
         let running = activity.snapshot()
         controllers.values.forEach { $0.refreshItems(running: running) }
     }
@@ -152,6 +214,7 @@ final class DockmanController: ObservableObject {
             if !dock.showForApps.isEmpty, !dock.showForApps.contains(frontAppPath ?? "") { runtime.enabled = false }
             controller.update(model: runtime)
             controller.appPrefs = config.apps
+            controller.coveredDisplays = coveredDisplays
             controller.reconcile(topology: topology, running: running)
         }
         // Tear down controllers whose dock was removed.
@@ -162,22 +225,12 @@ final class DockmanController: ObservableObject {
         orphanedDockIDs = Set(controllers.compactMap { $0.value.isOrphaned ? $0.key : nil })
         updateMouseMonitoring()
         updateHotkeys()
+        DockWidgets.syncClipboardWatch(docks: config.docks)
+        ConditionMonitor.sync(docks: config.docks)
         onStateChanged?()
     }
 
-    /// (Re)register ⌃⌥digit shortcuts only when the assignment actually changed.
-    private func updateHotkeys() {
-        var wanted: [Int: UUID] = [:]
-        for dock in config.docks { if let d = dock.behavior.hotkeyDigit, wanted[d] == nil { wanted[d] = dock.id } }
-        guard wanted != registeredHotkeys || !hotkeysRegistered else { return }
-        hotkeysRegistered = true
-        registeredHotkeys = wanted
-        hotKeys.register(wanted.mapValues { id in { [weak self] in self?.toggleDock(id) } },
-                         fixed: [HotKeys.focusKey: { [weak self] in self?.focusNextDock() },
-                                 HotKeys.searchKey: { [weak self] in self?.openSearch() }])
-    }
-
-    /// ⌃⌥0 / Tab: move keyboard focus to the next dock showing on this desktop.
+    /// The focus shortcut / Tab: move keyboard focus to the next dock showing on this desktop.
     func focusNextDock() {
         let order = config.docks.map(\.id)
         let start = focusedDock.flatMap { order.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
@@ -188,7 +241,7 @@ final class DockmanController: ObservableObject {
         NSSound.beep()                      // no dock visible here
     }
 
-    /// ⌃⌥Space: type-to-launch over every dock's items plus installed apps.
+    /// The search shortcut: type-to-launch over every dock's items plus installed apps.
     func openSearch() {
         SearchPanel.shared.show(dockItems: config.docks.flatMap { $0.items.compactMap(\.path) })
     }
@@ -236,24 +289,37 @@ final class DockmanController: ObservableObject {
 
     /// A new dock that copies the macOS Dock, shown on every desktop; pick its screens in Settings.
     func newSystemDockCopy() {
-        var dock = makeDefaultDock(name: "macOS Dock Copy")
-        dock.binding = .allSpaces
-        dock.mirrorsSystemDock = true
-        dock.items = SystemDockMirror.items()
-        config.docks.append(dock)
+        config.docks.append(makeMacDockCopy(name: "macOS Dock Copy"))
         persistAndReconcile()
     }
 
     /// Copy the macOS Dock's current layout into every mirroring dock that differs.
-    private func syncMirroredDocks() {
+    func syncMirroredDocks() {
         guard config.docks.contains(where: \.mirrorsSystemDock) else { return }
-        let items = SystemDockMirror.items()
+        MacDockExtras.recentApps = SystemDockMirror.recentApps()
+        let fresh = SystemDockMirror.items()
+        let freshApps = MacDockPrefs.pinnedApps(fresh)
         var changed = false
-        for i in config.docks.indices where config.docks[i].mirrorsSystemDock && config.docks[i].items != items {
-            config.docks[i].items = items
+        // Apps pinned or unpinned outside Dockman also update undo history and profiles, so
+        // restoring one never writes an outdated app list back to the macOS Dock.
+        if let known = SystemDockMirror.lastKnownApps {
+            let outside = MacDockPrefs.externalChanges(known: known, fresh: freshApps)
+            changed = foldOutsideAppChanges(added: outside.added, removed: outside.removed)
+        }
+        SystemDockMirror.lastKnownApps = freshApps
+        // Folders and files taken off the macOS Dock since the last read leave the synced Dock too.
+        let freshOthers = MacDockPrefs.otherPaths(fresh)
+        let vanished = Set(SystemDockMirror.lastKnownOthers ?? []).subtracting(freshOthers)
+        SystemDockMirror.lastKnownOthers = freshOthers
+        // Merge, don't overwrite: folders, files and widgets added on the synced Dock stay.
+        for i in config.docks.indices where config.docks[i].mirrorsSystemDock {
+            let merged = MacDockPrefs.merge(config.docks[i].items, fresh: fresh,
+                                            removed: SystemDockMirror.removedPaths, vanished: vanished)
+            guard merged != config.docks[i].items else { continue }
+            config.docks[i].items = merged
             changed = true
         }
-        if changed { persistAndReconcile() }
+        if changed { persistAndReconcile() } else { refreshActivity() }
     }
 
 
@@ -263,125 +329,23 @@ final class DockmanController: ObservableObject {
     private func updateMouseMonitoring() {
         let needed = config.docks.contains { $0.enabled && $0.behavior.autoHide && !$0.appearance.floating }
         if needed && mouseMonitors.isEmpty {
-            let global = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
-                self?.dispatchMouseMove()
+            let global = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                self?.dispatchMouseMove(event)
             }
-            let local = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
-                self?.dispatchMouseMove(); return event
+            let local = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                self?.dispatchMouseMove(event); return event
             }
             mouseMonitors = [global, local].compactMap { $0 }
         } else if !needed {
             mouseMonitors.forEach { NSEvent.removeMonitor($0) }
             mouseMonitors.removeAll()
         }
+        checkIntellihide()
     }
 
-    private func dispatchMouseMove() {
+    private func dispatchMouseMove(_ event: NSEvent) {
         let location = NSEvent.mouseLocation
-        controllers.values.forEach { $0.handleMouseMoved(location) }
-    }
-
-    // MARK: - Status-item actions
-
-    /// A SpaceRef for the Space currently shown on the primary display.
-    func currentSpaceRef() -> SpaceRef? {
-        let topology = monitor.topology
-        guard let display = topology.displays.first, let current = display.currentSpace else { return nil }
-        let ordinal = display.spaces.firstIndex(where: { $0.id == current.id })
-        return SpaceRef(spaceUUID: current.uuid,
-                        spaceID: current.id,
-                        displayUUID: display.displayIdentifier,
-                        ordinalIndex: ordinal)
-    }
-
-    func dock(_ id: UUID) -> DockModel? { config.docks.first { $0.id == id } }
-
-    /// Mutate a single Dock then persist + reconcile.
-    func mutate(_ id: UUID, _ change: (inout DockModel) -> Void) {
-        guard let index = config.docks.firstIndex(where: { $0.id == id }) else { return }
-        var edited = config.docks[index]
-        change(&edited)
-        guard edited != config.docks[index] else { return }
-        recordUndo(coalescing: true)        // every dock edit is undoable; a slider drag is one step
-        config.docks[index] = edited
-        persistAndReconcile()
-    }
-
-    func toggleDock(_ id: UUID) { mutate(id) { $0.enabled.toggle() } }
-    func renameDock(_ id: UUID, _ name: String) { mutate(id) { $0.name = name } }
-
-    // Item management (Settings "Items" editor + dock context menus).
-    func moveItems(_ id: UUID, from: IndexSet, to: Int) {
-        mutate(id) { $0.items.move(fromOffsets: from, toOffset: to) }
-    }
-    func removeItems(_ id: UUID, at offsets: IndexSet) {
-        mutate(id) { $0.items.remove(atOffsets: offsets) }
-    }
-    func appendItem(_ id: UUID, _ item: ConfigKit.DockItem) {
-        mutate(id) {
-            // At most one running-apps zone per dock — a second would render every
-            // running app twice.
-            if item == .runningAppsZone, $0.items.contains(.runningAppsZone) { return }
-            $0.items.append(item)
-        }
-    }
-
-    func pinDockHere(_ id: UUID) {
-        guard let ref = currentSpaceRef() else { return }
-        mutate(id) { $0.binding = Binding(mode: .spaces, spaces: [ref]) }
-    }
-
-    func setSummonWindows(_ id: UUID, _ on: Bool) {
-        mutate(id) { $0.behavior.summonWindows = on }
-        if on, !AXWindowControl.isTrusted { AXWindowControl.requestTrust() }
-    }
-
-    func newDockHere() {
-        var dock = makeDefaultDock(name: "Dock \(config.docks.count + 1)")
-        if let ref = currentSpaceRef() {
-            dock.binding = Binding(mode: .spaces, spaces: [ref])
-        }
-        recordUndo()
-        config.docks.append(dock)
-        persistAndReconcile()
-    }
-
-    func applyTheme(_ id: UUID, _ theme: Appearance.Theme) { mutate(id) { $0.appearance.apply(theme) } }
-
-    /// Copy a dock (items, look, behaviour, placement) under a new id, right after the original.
-    @discardableResult
-    func duplicateDock(_ id: UUID) -> UUID? {
-        guard let i = index(of: id) else { return nil }
-        recordUndo()
-        var copy = config.docks[i]
-        copy.id = UUID()
-        copy.name = config.docks[i].name + " Copy"
-        config.docks.insert(copy, at: i + 1)
-        persistAndReconcile()
-        return copy.id
-    }
-
-    /// Write all docks to a JSON file the user picked.
-    func exportDocks(to url: URL) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(config).write(to: url, options: .atomic)
-    }
-
-    /// Replace the docks with those in an exported file. Machine-specific global
-    /// settings (login item, system Dock) are kept. Throws if the file isn't a Dockman export.
-    func importDocks(from url: URL) throws {
-        let imported = try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
-        guard !imported.docks.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-        recordUndo()
-        config.docks = imported.docks
-        persistAndReconcile()
-    }
-
-    func deleteDock(_ id: UUID) {
-        recordUndo()
-        config.docks.removeAll { $0.id == id }
-        persistAndReconcile()
+        controllers.values.forEach { $0.handleMouseMoved(location, dx: event.deltaX, dy: event.deltaY) }
     }
 
     // MARK: - Hide system Dock (docs/05 R-17)
@@ -390,7 +354,7 @@ final class DockmanController: ObservableObject {
         guard config.global.hideSystemDock != on else { return }
         if on {
             config.global.priorDockAutohide = SystemDock.autohide
-            SystemDock.hide()
+            SystemDock.hide(priorAutohide: config.global.priorDockAutohide ?? false)
         } else {
             SystemDock.restore(priorAutohide: config.global.priorDockAutohide ?? false)
             config.global.priorDockAutohide = nil
@@ -401,7 +365,12 @@ final class DockmanController: ObservableObject {
     }
 
     private func syncSystemDock() {
-        if config.global.hideSystemDock { SystemDock.hide() }
+        if config.global.hideSystemDock {
+            SystemDock.hide(priorAutohide: config.global.priorDockAutohide ?? false)
+        } else if SystemDock.looksHiddenByDockman {
+            // Dockman died while hiding the Dock (crash, force-quit): put it back now.
+            SystemDock.restore(priorAutohide: config.global.priorDockAutohide ?? false)
+        }
     }
 
     func persistAndReconcile() {
@@ -428,6 +397,8 @@ final class DockmanController: ObservableObject {
         guard let index = config.docks.firstIndex(where: { $0.id == id }) else { return }
         if config.docks[index].items != items { recordUndo() }
         config.docks[index].items = items
+        config.docks[index].pruneItemConditions()
+        ConditionMonitor.sync(docks: config.docks)
         try? store.save(config)
         onStateChanged?()
     }
@@ -436,11 +407,18 @@ final class DockmanController: ObservableObject {
     /// position). The Dock already re-rendered, so no re-pin is needed.
     private func updateDockFromDock(_ id: UUID, _ edited: DockModel) {
         guard let index = config.docks.firstIndex(where: { $0.id == id }) else { return }
-        if config.docks[index].items != edited.items || config.docks[index].customIcons != edited.customIcons {
+        var edited = edited
+        edited.pruneItemConditions()   // a removed item's condition mustn't hide it when re-added
+        if config.docks[index].items != edited.items || config.docks[index].customIcons != edited.customIcons
+            || config.docks[index].itemConditions != edited.itemConditions {
             recordUndo()
         }
+        pushMirrorEdits(from: config.docks[index], to: edited)
         config.docks[index].items = edited.items
         config.docks[index].customIcons = edited.customIcons
+        config.docks[index].itemConditions = edited.itemConditions
+        config.docks[index].unreadConditions = edited.unreadConditions
+        ConditionMonitor.sync(docks: config.docks)
         config.docks[index].behavior.collapsed = edited.behavior.collapsed
         config.docks[index].appearance.floatX = edited.appearance.floatX
         config.docks[index].appearance.floatY = edited.appearance.floatY
@@ -460,21 +438,32 @@ final class DockmanController: ObservableObject {
             if let id = dockID(named: name), let i = index(of: id), !config.docks[i].enabled { toggleDock(id) }
         case .hide(let name):
             if let id = dockID(named: name), let i = index(of: id), config.docks[i].enabled { toggleDock(id) }
+        case .open(let name, let n):
+            if let id = dockID(named: name), controllers[id]?.openItem(number: n) != true { NSSound.beep() }
+        case .search:
+            openSearch()
+        case .settings:
+            break   // window-level; AppDelegate opens it
         }
     }
 
     private func runActionCommand(_ action: DockAction) {
-        if let url = URL(string: action.value), let command = DockmanURL.parse(url) { handle(command) }
+        guard let url = URL(string: action.value), let command = DockmanURL.parse(url) else { return }
+        // Action items can come from an imported Dock, so they get the same Replace-mode guard as links.
+        let target = command.dock.flatMap { dockID(named: $0) }.flatMap { dock($0) }
+        guard DockmanURL.allowsExternal(command, targetMirrorsSystemDock: target?.mirrorsSystemDock ?? false,
+                                        replaceMode: config.global.mode == .replace) else { NSSound.beep(); return }
+        handle(command)
     }
 
-    private func dockID(named name: String) -> UUID? {
+    func dockID(named name: String) -> UUID? {
         config.docks.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })?.id
     }
-    private func index(of id: UUID) -> Int? { config.docks.firstIndex(where: { $0.id == id }) }
+    func index(of id: UUID) -> Int? { config.docks.firstIndex(where: { $0.id == id }) }
 
     // MARK: - Defaults
 
-    private func makeDefaultDock(name: String) -> DockModel {
+    func makeDefaultDock(name: String) -> DockModel {
         let candidates = [
             "/System/Library/CoreServices/Finder.app",
             "/Applications/Safari.app",

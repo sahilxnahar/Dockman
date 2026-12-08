@@ -15,11 +15,20 @@ struct GeneralSettingsView: View {
                     get: { controller.isLoginItemEnabled },
                     set: { _ in controller.toggleLaunchAtLogin() }))
             }
-            Section("System Dock") {
-                Toggle("Hide the built-in macOS Dock", isOn: Binding(
-                    get: { controller.config.global.hideSystemDock },
-                    set: { controller.setHideSystemDock($0) }))
-                Text("Restored automatically when turned off.")
+            Section {
+                Picker("Mode", selection: Binding(
+                    get: { controller.config.global.mode ?? .addOn },
+                    set: { controller.setMode($0) })) {
+                    Text("Replace and sync").tag(DockmanMode.replace)
+                    Text("Keep my Dock").tag(DockmanMode.addOn)
+                }
+                .pickerStyle(.radioGroup)
+            } header: {
+                Text("Your Mac's Dock")
+            } footer: {
+                Text(controller.config.global.mode == .replace
+                     ? "Dockman hides the macOS Dock and shows its own Dock with the same apps, kept in sync. Quitting Dockman brings the macOS Dock back."
+                     : "The macOS Dock stays as it is. Dockman shows only the Docks you create.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Accessibility") {
@@ -66,10 +75,44 @@ struct GeneralSettingsView: View {
                 }
             }
             Section("Keyboard") {
-                LabeledContent("Navigate docks", value: "⌃⌥0, then ← → Return, Space for menu, Tab, Esc")
-                LabeledContent("Search and launch", value: "⌃⌥Space")
+                ForEach(ShortcutPrefs.Name.allCases, id: \.self) { ShortcutRecorder(name: $0, controller: controller) }
+                Toggle("⌃⌘1–9 open the Dock's icons", isOn: Binding(
+                    get: { controller.config.global.shortcuts.openItems },
+                    set: { controller.setOpenItemShortcuts($0) }))
+                    .help("Opens the 1st–9th icon of the Dock under the pointer, like clicking it")
+                Text("After Navigate docks: ← → move, Return opens, Space shows the menu, Tab goes to the next Dock, Esc leaves. Switch windows: keep holding the keys; add ⇧ to go back.")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Show/hide a dock", value: "⌃⌥1–9 (set per dock)")
             }
+            Section {
+                ForEach(TapAction.allCases, id: \.self) { action in
+                    Picker(action.title, selection: Binding(
+                        get: { controller.config.global.shortcuts.tap(for: action) },
+                        set: { controller.setModifierTap($0, for: action) })) {
+                        Text("None").tag(ModifierTap?.none)
+                        ForEach(ModifierTap.allCases, id: \.self) { Text($0.title).tag(ModifierTap?.some($0)) }
+                    }
+                }
+            } header: {
+                Text("Double-Tap a Modifier")
+            } footer: {
+                let used = Set(TapAction.allCases.compactMap { controller.config.global.shortcuts.tap(for: $0) })
+                let clash = used.contains(.fn) || used.contains(.leftControl) || used.contains(.rightControl)
+                Text("Needs Accessibility permission. Turn it on in System Settings ▸ Privacy & Security ▸ Accessibility."
+                     + (clash ? " fn and Control double taps can also start macOS Dictation, and fn can open the emoji picker; "
+                        + "change those in System Settings ▸ Keyboard if both fire." : ""))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            AppShortcutsSection(controller: controller)
+            TraySettingsSection()
+            WorkspaceSettingsSection()
+            BrowserTabsSettingsSection()
+            DimSettingsSection()
+            TiledResizeSettingsSection()
+            SnapLayoutsSettingsSection()
+            SyncSettingsSection()
+            UserScriptsSettingsSection()
+            NotchShelfSettingsSection()
             Section("Docks") {
                 Button("Add Dock on Current Desktop") { controller.newDockHere() }
                 Button("Add Copy of the macOS Dock") { controller.newSystemDockCopy() }
@@ -81,6 +124,7 @@ struct GeneralSettingsView: View {
                 Text("Import replaces your current docks with the ones in the file.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            PreviewCostSection()
             Section("About") {
                 LabeledContent("Version", value: appVersion())
                 LabeledContent("Scripting", value: "dockman://toggle?dock=Name")
@@ -116,5 +160,54 @@ struct GeneralSettingsView: View {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         return "\(v) (\(b))"
+    }
+}
+
+// MARK: - App shortcuts
+
+/// Per-app "open app" shortcuts, plus suggestions for the apps you bring forward most.
+struct AppShortcutsSection: View {
+    @ObservedObject var controller: DockmanController
+    @ObservedObject private var stats = LaunchStats.shared
+
+    var body: some View {
+        let prefs = controller.config.global.shortcuts
+        Section {
+            ForEach(prefs.appShortcuts.keys.sorted { ShortcutPrefs.appName($0) < ShortcutPrefs.appName($1) }, id: \.self) {
+                ShortcutRecorder(appPath: $0, controller: controller)
+            }
+            Button("Add App Shortcut…") { addApp() }
+            let suggested = stats.suggestions(for: prefs)
+            if !suggested.isEmpty {
+                Text("Suggested").font(.caption.bold()).foregroundStyle(.secondary)
+                ForEach(suggested, id: \.path) { s in
+                    LabeledContent {
+                        HStack(spacing: 6) {
+                            Text(s.shortcut.display).monospacedDigit()
+                            Button("Use") { controller.setAppShortcut(s.path, s.shortcut) }
+                                .accessibilityLabel("Use \(s.shortcut.display) for \(ShortcutPrefs.appName(s.path))")
+                            Button("Dismiss") { stats.dismiss(s.path) }
+                                .accessibilityLabel("Dismiss suggestion for \(ShortcutPrefs.appName(s.path))")
+                        }
+                    } label: { AppLabel(path: s.path) }
+                }
+            }
+        } header: {
+            Text("App Shortcuts")
+        } footer: {
+            Text("A shortcut opens its app, or hides it when it is already in front. Suggestions come from the apps you use most, counted on this Mac only.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func addApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        let prefs = controller.config.global.shortcuts
+        guard prefs.appShortcuts[path] == nil else { return }
+        // Start with a free proposal; the row's recorder changes it.
+        if let s = ShortcutSuggestions.propose(for: path, in: prefs) { controller.setAppShortcut(path, s) } else { NSSound.beep() }
     }
 }

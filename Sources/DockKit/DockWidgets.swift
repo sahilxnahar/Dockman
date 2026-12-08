@@ -7,6 +7,10 @@ import ConfigKit
 /// system posts a power-source change. Nothing runs until a widget is on a Dock.
 public enum DockWidgets {
     public static let changed = Notification.Name("xyz.waqas.dockman.widgetsChanged")
+    /// The app's Profiles menu (switch, save), shown by the Profile widget; the active profile is checked.
+    public static var profilesMenu: (() -> NSMenu)?
+    /// The saved profile matching the current Docks, if any; cheap enough for hover.
+    public static var activeProfileName: (() -> String?)?
 
     // MARK: Ticker
 
@@ -36,8 +40,18 @@ public enum DockWidgets {
             startClipboardWatch()
         case .calendar:
             startCalendar()
+        case .desktops:
+            DesktopSwitcher.startWatching()
         default:
             break
+        }
+    }
+
+    /// Run `handler` on the main queue when `kind` changes. Filters in the closure: a Swift enum
+    /// as the `object:` filter is boxed afresh on each call, so NotificationCenter never matches it.
+    static func observe(_ kind: WidgetKind, _ handler: @escaping () -> Void) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(forName: changed, object: nil, queue: .main) { note in
+            if (note.object as? WidgetKind) == kind { handler() }
         }
     }
 
@@ -52,6 +66,7 @@ public enum DockWidgets {
         case .clock:   return tile(size: size, top: dayText(), main: timeText(), mainColor: .labelColor)
         case .battery: return batteryImage(size: size)
         case .calendar: return calendarTile(size: size)
+        case .systemStats: return SystemStats.image(size: size)
         default:       return nil
         }
     }
@@ -66,6 +81,13 @@ public enum DockWidgets {
             return "Battery \(b.percent)%" + (b.charging ? ", charging" : "")
         case .calendar:
             return calendarAccessibilityText()
+        case .systemStats:
+            return SystemStats.accessibilityText()
+        case .desktops:
+            return DesktopSwitcher.label(screen: nil)
+        case .profiles:
+            let active = activeProfileName?()
+            return active.map { "Profile: \($0)" } ?? "Profile: none active"
         default:
             return kind.displayName
         }
@@ -136,10 +158,18 @@ public enum DockWidgets {
         return dir
     }
 
-    /// Park files on the shelf as symlinks (the originals never move).
-    static func addToShelf(_ urls: [URL]) {
-        let dir = shelfDirectory
-        for url in urls {
+    /// Park files on the shelf as symlinks (the originals never move). A file already parked is skipped.
+    static func addToShelf(_ urls: [URL], in dir: URL = shelfDirectory) {
+        var parked = Set(shelfItems(in: dir).map(\.original.path))
+        for var url in urls where parked.insert(url.path).inserted {
+            // Temporary files (screenshot thumbnails, some browser/Mail drags) vanish later: keep a copy instead.
+            if isTemporary(url) {
+                let keptDir = dir.appendingPathComponent(".kept").resolvingSymlinksInPath().path
+                let same = parked.contains { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path.hasPrefix(keptDir) && ($0 as NSString).lastPathComponent == url.lastPathComponent
+                    && FileManager.default.contentsEqual(atPath: $0, andPath: url.path) }
+                if same { continue }   // this file was parked already
+                if let kept = keepCopy(url, in: dir) { url = kept }
+            }
             var dest = dir.appendingPathComponent(url.lastPathComponent)
             var n = 2
             while (try? dest.checkResourceIsReachable()) == true || FileManager.default.destinationOfSymbolicLinkSafe(dest) != nil {
@@ -149,13 +179,54 @@ public enum DockWidgets {
             }
             try? FileManager.default.createSymbolicLink(at: dest, withDestinationURL: url)
         }
+        NotificationCenter.default.post(name: changed, object: WidgetKind.shelf)
     }
 
-    static func clearShelf() {
-        let dir = shelfDirectory
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] {
+    /// The parked links and the files they point to, sorted by name. Shared by the Shelf widget and the edge tray.
+    static func shelfItems(in dir: URL = shelfDirectory) -> [(link: URL, original: URL)] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.compactMap { name in
+            let link = dir.appendingPathComponent(name)
+            return FileManager.default.destinationOfSymbolicLinkSafe(link).map { (link, URL(fileURLWithPath: $0)) }
+        }
+    }
+
+    /// True only for a shelf link itself: a symlink directly inside the shelf folder. Anything
+    /// else named by a drag (another app can put any path there) must never be removed.
+    static func isTemporary(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().path
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
+        return path.hasPrefix("/private/var/folders/") || path.hasPrefix("/var/folders/") || path.hasPrefix(tmp)
+    }
+
+    /// Copies `url` into the shelf's hidden ".kept" folder under a fresh name; nil if the copy fails.
+    private static func keepCopy(_ url: URL, in dir: URL) -> URL? {
+        let kept = dir.appendingPathComponent(".kept").appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+            let dest = kept.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.copyItem(at: url, to: dest)
+            return dest
+        } catch { return nil }
+    }
+
+    static func isShelfLink(_ path: String, in dir: URL = shelfDirectory) -> Bool {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == dir.resolvingSymlinksInPath().path,
+              !url.lastPathComponent.isEmpty, url.lastPathComponent != ".." else { return false }
+        let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        return type == .typeSymbolicLink
+    }
+
+    static func clearShelf(in dir: URL = shelfDirectory) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        where isShelfLink(dir.appendingPathComponent(name).path, in: dir) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))   // removes the link only
         }
+        // Copies kept for temporary files go to the Trash, not away for good.
+        let kept = dir.appendingPathComponent(".kept")
+        if FileManager.default.fileExists(atPath: kept.path) { try? FileManager.default.trashItem(at: kept, resultingItemURL: nil) }
+        NotificationCenter.default.post(name: changed, object: WidgetKind.shelf)
     }
 
     // MARK: Recent items (Spotlight's last-used dates; no extra permission)
@@ -198,6 +269,17 @@ public enum DockWidgets {
             }
         case .trash:
             NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/.Trash"))
+        case .profiles:
+            let menu = profilesMenu?() ?? NSMenu()
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        case .showDesktop:
+            ShowDesktop.toggle()
+        case .apps:
+            LaunchGrid.shared.toggle()
+        case .systemStats:
+            SystemStats.openActivityMonitor()   // normally a popover (DockContentView)
+        case .fileActions, .desktops:
+            break   // needs the cell to anchor its menu; DockContentView handles the click
         case .shelf, .recents, .clipboard, .notes, .calendar:
             break   // shown as popovers by DockContentView
         }

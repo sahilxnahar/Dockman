@@ -27,14 +27,19 @@ public final class DockItemCell: NSView {
     /// Index in the Dock's `items` array, or nil for dynamic zone entries.
     public let modelIndex: Int?
     public var isRunning = false { didSet { updateIndicator() } }
+    /// Windows the app has open; with `dotPerWindow`, up to three dots show it.
+    public var windowCount = 0 { didSet { if windowCount != oldValue { updateIndicator() } } }
+    public var dotPerWindow = false
     /// The app is frontmost: drawn with a different *shape*, never colour alone.
     public var isActive = false { didSet { updateIndicator() } }
+    public var isAppHidden = false { didSet { iconView.alphaValue = isAppHidden ? 0.45 : 1 } }
 
     public var onActivate: (() -> Void)?
     public var onContextMenu: ((NSEvent) -> Void)?
     public var onBeginDrag: ((DockItemCell, NSEvent) -> Void)?
     /// Scroll-wheel over the icon (used to cycle the app's windows).
     public var onScroll: ((NSEvent) -> Void)?
+    public var onMiddleClick: (() -> Void)?
     /// Per-dock motion style (set by the Dock right after creating the cell).
     public var hoverEffect: Appearance.HoverEffect = .grow
     public var launchEffect: Appearance.LaunchEffect = .bounce
@@ -43,18 +48,30 @@ public final class DockItemCell: NSView {
 
     /// When true the Dock drives the icon size via `setMagnification` on cursor
     /// movement, so the cell's own hover-grow stands down to avoid fighting it.
+    /// Pointer entered (true) or left (false) the icon; used for window previews.
+    public var onHover: ((Bool) -> Void)?
+    /// Fired after a ~0.5 s hold; returns true when it opened something, so the release doesn't activate.
+    public var onLongPress: (() -> Bool)?
+    var pressTimer: Timer?
+    var pressConsumed = false
     public var magnificationEnabled = false { didSet { if !magnificationEnabled { iconView.frame = baseIconFrame } } }
 
     private let iconView = NSImageView()
-    private let dot = NSView()
-    private var downPoint: NSPoint = .zero
-    private var dragging = false
-    private let iconSize: CGFloat
+    /// Shown instead of the item's icon (a minimised window's picture).
+    public var thumbnail: NSImage? { didSet { reloadIcon() } }
+    let dot = NSView()
+    var downPoint: NSPoint = .zero
+    var dragging = false
+    let iconSize: CGFloat
     private let edge: Appearance.Edge
     private var tracking: NSTrackingArea?
     private let customIcon: String?
+    /// Calendar/Clock drawn live, unless the user chose their own icon.
+    private let liveKind: LiveIcons.Kind?
     private var bouncePanel: NSPanel?
     private let badge = NSTextField(labelWithString: "")
+    var smartBadgePath: String?
+    var smartMarkView: SmartMarkView?
     private var widgetObserver: NSObjectProtocol?
     private var dwellLayer: CAShapeLayer?
     private var dwellWork: DispatchWorkItem?
@@ -69,6 +86,7 @@ public final class DockItemCell: NSView {
         self.iconSize = iconSize
         self.edge = edge
         self.customIcon = customIcon
+        liveKind = customIcon == nil ? LiveIcons.kind(for: item) : nil
         displayName = labelOverride ?? item.label ?? (item.path.map { ($0 as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "") })
         super.init(frame: NSRect(x: 0, y: 0, width: iconSize, height: iconSize + Self.dotZone))
         wantsLayer = true
@@ -76,7 +94,8 @@ public final class DockItemCell: NSView {
         widthAnchor.constraint(equalToConstant: iconSize).isActive = true
         heightAnchor.constraint(equalToConstant: iconSize + Self.dotZone).isActive = true
 
-        iconView.image = Self.customImage(customIcon, size: iconSize) ?? Self.image(for: item, size: iconSize)
+        reloadIcon()
+        if let liveKind { LiveIcons.register(self, kind: liveKind) }
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.frame = NSRect(x: 0, y: Self.dotZone, width: iconSize, height: iconSize)
         iconView.autoresizingMask = [.width]
@@ -99,19 +118,20 @@ public final class DockItemCell: NSView {
         setAccessibilityRole(.button)
         setAccessibilityLabel(displayName)
         if case .widget(.clipboard) = item { DockWidgets.startUpdates(for: .clipboard) }
-        if case .widget(let kind) = item, kind == .clock || kind == .battery || kind == .calendar {
+        if case .widget(.profiles) = item { setAccessibilityLabel(DockWidgets.accessibilityText(for: .profiles)) }
+        if case .widget(.systemStats) = item { SystemStats.register(self) }
+        if case .widget(.desktops) = item { DockWidgets.startUpdates(for: .desktops); widgetObserver = DockWidgets.observe(.desktops) { [weak self] in self?.reloadIcon() } }
+        if case .widget(let kind) = item, [.clock, .battery, .calendar, .systemStats].contains(kind) {
             DockWidgets.startUpdates(for: kind)
             setAccessibilityLabel(DockWidgets.accessibilityText(for: kind))
-            widgetObserver = NotificationCenter.default.addObserver(
-                forName: DockWidgets.changed, object: kind, queue: .main
-            ) { [weak self] _ in
+            widgetObserver = DockWidgets.observe(kind) { [weak self] in
                 self?.reloadIcon()
                 self?.setAccessibilityLabel(DockWidgets.accessibilityText(for: kind))
             }
         }
     }
     required init?(coder: NSCoder) { fatalError() }
-    deinit { widgetObserver.map(NotificationCenter.default.removeObserver) }
+    deinit { widgetObserver.map(NotificationCenter.default.removeObserver); pressTimer?.invalidate() }
 
     /// Unread-count badge text from the system Dock (nil hides it). Sits on the icon's
     /// top-right corner, like the system Dock's.
@@ -130,7 +150,10 @@ public final class DockItemCell: NSView {
     }
 
     public func reloadIcon() {
-        iconView.image = Self.customImage(customIcon, size: iconSize) ?? Self.image(for: item, size: iconSize)
+        if case .widget(.desktops) = item, thumbnail == nil, customIcon == nil {   // per display, so not in the static image(for:)
+            iconView.image = DesktopSwitcher.tile(size: iconSize, screen: window?.screen); setAccessibilityLabel(DesktopSwitcher.label(screen: window?.screen)); return }
+        iconView.image = thumbnail ?? Self.customImage(customIcon, size: iconSize)
+            ?? liveKind.map { LiveIcons.image($0, size: iconSize) } ?? Self.image(for: item, size: iconSize)
     }
 
     // MARK: Running indicator
@@ -142,6 +165,8 @@ public final class DockItemCell: NSView {
         setAccessibilityValue(isRunning ? (isActive ? "running, frontmost" : "running") : nil)
         guard !dot.isHidden, let layer = dot.layer else { return }
         let k: CGFloat = DockAccess.highContrast ? 1.5 : 1
+        layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        if dotPerWindow, windowCount > 1 { drawWindowDots(layer, count: min(windowCount, 3), k: k); return }
         var size: NSSize
         switch style {
         case .bar:  size = NSSize(width: (isActive ? 22 : 10) * k, height: 3 * k)
@@ -265,7 +290,7 @@ public final class DockItemCell: NSView {
     private func stopBounce() {
         bouncePanel?.orderOut(nil)
         bouncePanel = nil
-        iconView.alphaValue = 1
+        iconView.alphaValue = isAppHidden ? 0.45 : 1
     }
 
     // VoiceOver: VO-Space activates, VO-Shift-M opens the item's menu.
@@ -275,6 +300,7 @@ public final class DockItemCell: NSView {
               let event = NSEvent.mouseEvent(with: .rightMouseDown, location: convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil),
                                              modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                                              context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return false }
+        WindowPreview.shared.dismiss()   // the menu replaces the hover preview, as in the macOS Dock
         onContextMenu?(event)
         return true
     }
@@ -286,23 +312,17 @@ public final class DockItemCell: NSView {
     public override func mouseDown(with event: NSEvent) {
         cancelDwell()
         HoverLabel.shared.hide()
+        WindowPreview.shared.dismiss()
         downPoint = event.locationInWindow
         dragging = false
-    }
-    public override func mouseDragged(with event: NSEvent) {
-        guard item.isUserManaged, modelIndex != nil, !dragging else { return }
-        let dx = event.locationInWindow.x - downPoint.x
-        let dy = event.locationInWindow.y - downPoint.y
-        if (dx * dx + dy * dy) > 36 {
-            dragging = true
-            onBeginDrag?(self, event)
-        }
-    }
-    public override func mouseUp(with event: NSEvent) {
-        if !dragging { onActivate?() }
+        startLongPress()
     }
     public override func rightMouseDown(with event: NSEvent) {
+        WindowPreview.shared.dismiss()   // the menu replaces the hover preview, as in the macOS Dock
         onContextMenu?(event)
+    }
+    public override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2, let onMiddleClick { onMiddleClick() } else { super.otherMouseUp(with: event) }
     }
 
     // MARK: Hover feedback
@@ -320,15 +340,20 @@ public final class DockItemCell: NSView {
     public override func mouseEntered(with event: NSEvent) {
         if !magnificationEnabled { setHovered(true) }
         if DockAccess.prefs.dwellClick { startDwell() }
-        if let displayName { HoverLabel.shared.show(displayName, beside: self, edge: edge) }
+        // The Profile widget names the active profile, which can change while the Dock is up.
+        let label: String? = { if case .widget(.profiles) = item { return DockWidgets.accessibilityText(for: .profiles) }
+            if case .widget(.desktops) = item { return DesktopSwitcher.label(screen: window?.screen) }; return displayName }()
+        if let label, !WindowPreview.shared.isShowing { HoverLabel.shared.show(label, beside: self, edge: edge) }
+        onHover?(true)
     }
     public override func mouseExited(with event: NSEvent) {
         if !magnificationEnabled { setHovered(false) }
         cancelDwell()
         HoverLabel.shared.hide(ifOwnedBy: self)
+        onHover?(false)
     }
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { HoverLabel.shared.hide(ifOwnedBy: self); stopBounce() }
+        if newWindow == nil { HoverLabel.shared.hide(ifOwnedBy: self); stopBounce(); cancelLongPress() }
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -444,6 +469,10 @@ public final class DockItemCell: NSView {
             image = NSWorkspace.shared.icon(forFile: path)
         case .folder(let path, _, _):
             image = NSWorkspace.shared.icon(forFile: path)
+        case .appGroup(_, let apps):
+            image = AppGroupIcon.tile(apps: apps, size: size)
+        case .action(let action) where action.kind == .launchApp && action.symbol == nil:
+            image = NSWorkspace.shared.icon(forFile: action.value)
         case .action(let action):
             image = NSImage(systemSymbolName: action.symbol ?? "bolt.circle.fill",
                             accessibilityDescription: action.label)

@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import ConfigKit
 import DockKit
 
-private enum SettingsTab: Hashable {
+enum SettingsTab: Hashable {
     case general
     case dock(UUID)
 }
@@ -20,9 +20,18 @@ extension Color {
 
 // Local patch: @State is a SwiftUI macro whose plugin ships only with full Xcode, not the
 // Command Line Tools, so the selected tab lives in a plain ObservableObject instead.
-private final class SettingsTabModel: ObservableObject {
+final class SettingsTabModel: ObservableObject {
     static let shared = SettingsTabModel()
     @Published var selection: SettingsTab = .general
+    /// Which group of a Dock's settings is showing; kept when switching Docks.
+    @Published var page: DockPage = .items
+    /// Settings search text; non-empty swaps the sidebar for matching sections.
+    @Published var query = ""
+}
+
+/// A Dock's settings, split so each view holds one job instead of one long scroll.
+enum DockPage: String, CaseIterable, Hashable {
+    case items = "Items", appearance = "Appearance", behavior = "Behavior", placement = "Placement"
 }
 
 struct SettingsRootView: View {
@@ -33,6 +42,7 @@ struct SettingsRootView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $tab.selection) {
+                if !tab.query.isEmpty { SettingsSearchResults(controller: controller, tab: tab) } else {
                 Section("Docks") {
                     ForEach(controller.config.docks) { dock in
                         Label(dock.name, systemImage: dock.enabled ? "rectangle.stack.fill" : "rectangle.stack")
@@ -42,7 +52,9 @@ struct SettingsRootView: View {
                 Section {
                     Label("General", systemImage: "gearshape").tag(SettingsTab.general)
                 }
+                }
             }
+            .searchable(text: $tab.query, placement: .sidebar, prompt: "Search settings")
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
             .toolbar {
                 Button {
@@ -70,24 +82,29 @@ struct SettingsRootView: View {
 
 struct DockSettingsView: View {
     @ObservedObject var controller: DockmanController
+    @ObservedObject private var tab = SettingsTabModel.shared
     let dockID: UUID
-
-    private let tints: [(String, String?)] = [
-        ("Default", nil), ("Blue", "#0A84FF"), ("Purple", "#BF5AF2"),
-        ("Pink", "#FF375F"), ("Orange", "#FF9F0A"), ("Green", "#30D158"), ("Gray", "#8E8E93"),
-    ]
 
     var body: some View {
         if let dock = controller.dock(dockID) {
             Form {
-                Section("Dock") {
+                Section {
                     TextField("Name", text: Binding(
                         get: { dock.name }, set: { controller.renameDock(dockID, $0) }))
-                    Toggle("Enabled", isOn: Binding(
+                    Toggle("Show this Dock", isOn: Binding(
                         get: { dock.enabled }, set: { controller.setEnabled(dockID, $0) }))
-                    Toggle("Mirror the macOS Dock", isOn: Binding(
+                    Picker("Settings", selection: $tab.page) {
+                        ForEach(DockPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                if tab.page == .behavior {
+                Section("When It Shows") {
+                    Toggle("Sync with the macOS Dock", isOn: Binding(
                         get: { dock.mirrorsSystemDock }, set: { controller.setMirrorsSystemDock(dockID, $0) }))
-                        .help("Keep this dock's items in sync with the built-in Dock's apps and folders")
+                        .help("Keep this Dock's apps the same as the macOS Dock's, both ways")
                     focusMenu(dock)
                     appTriggerMenu(dock)
                 }
@@ -105,6 +122,32 @@ struct DockSettingsView: View {
                                 set: { controller.setRevealDelay(dockID, $0) }), in: 0...1, step: 0.05)
                         }
                         .help("How long the cursor rests at the edge before the dock appears")
+                        Picker("Hide", selection: Binding(
+                            get: { dock.behavior.hiding.mode },
+                            set: { m in controller.setHiding(dockID) { $0.mode = m } })) {
+                            Text("Always").tag(HidePrefs.Mode.always)
+                            Text("When a window touches it").tag(HidePrefs.Mode.anyWindow)
+                            Text("When the front app's window touches it").tag(HidePrefs.Mode.focusedApp)
+                            Text("When a full-size window touches it").tag(HidePrefs.Mode.maximized)
+                        }
+                        .help("Always: hidden until the cursor reaches the edge. The others keep the Dock showing until a window gets in its way.")
+                        VStack(alignment: .leading) {
+                            LabeledContent("Hide Delay", value: String(format: "%.2f s", dock.behavior.hiding.hideDelay))
+                            Slider(value: Binding(
+                                get: { dock.behavior.hiding.hideDelay },
+                                set: { d in controller.setHiding(dockID) { $0.hideDelay = d } }), in: HidePrefs.hideDelayRange, step: 0.05)
+                        }
+                        .help("How long the dock waits after the cursor leaves before it hides")
+                        Toggle("Push against the edge to show", isOn: Binding(
+                            get: { dock.behavior.hiding.pressure },
+                            set: { on in controller.setHiding(dockID) { $0.pressure = on } }))
+                            .help("The dock appears only when you push past the screen edge, so moving to another display doesn't show it")
+                        Picker("Reveal from Corner", selection: Binding(
+                            get: { dock.behavior.hiding.revealCorner },
+                            set: { v in controller.setHiding(dockID) { $0.revealCorner = v } })) {
+                            ForEach(HidePrefs.RevealCorner.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .help("Moving the pointer into this corner of the display also shows the dock")
                     }
                     Toggle("Collapsed to a button", isOn: Binding(
                         get: { dock.behavior.collapsed }, set: { controller.setCollapsed(dockID, $0) }))
@@ -114,11 +157,27 @@ struct DockSettingsView: View {
                         Text("None").tag(0)
                         ForEach(1...9, id: \.self) { Text("⌃⌥\($0)").tag($0) }
                     }
+                    DockExtrasRows(controller: controller, dockID: dockID, dock: dock)
                     Toggle("Summon windows to this screen", isOn: Binding(
                         get: { dock.behavior.summonWindows }, set: { controller.setSummonWindows(dockID, $0) }))
                     Toggle("Show over fullscreen apps", isOn: Binding(
                         get: { dock.behavior.showOverFullscreen }, set: { controller.setShowOverFullscreen(dockID, $0) }))
                 }
+
+                taskbarSection(dock)
+
+                Section {
+                    HStack {
+                        Button("Duplicate Dock") {
+                            if let id = controller.duplicateDock(dockID) { SettingsTabModel.shared.selection = .dock(id) }
+                        }
+                        Spacer()
+                        Button("Delete Dock", role: .destructive) { controller.deleteDock(dockID) }
+                    }
+                }
+                }
+
+                if tab.page == .placement {
 
                 Section {
                     PlacementPicker(controller: controller, dockID: dockID)
@@ -172,93 +231,13 @@ struct DockSettingsView: View {
                         get: { dock.appearance.locked }, set: { controller.setLocked(dockID, $0) }))
                         .help("Stops items being dragged out of order and a floating dock being moved")
                 }
-
-                Section("Look") {
-                    Menu("Apply Theme") {
-                        ForEach(Appearance.themes, id: \.name) { theme in
-                            Button(theme.name) { controller.applyTheme(dockID, theme) }
-                        }
-                    }
-                    .help("One-click look: style, tint, corners and opacity")
-                    Picker("Style", selection: Binding(
-                        get: { dock.appearance.style }, set: { controller.setStyle(dockID, $0) })) {
-                        ForEach([Appearance.Style.liquidGlass, .classic, .solid, .minimal], id: \.self) {
-                            Text($0.displayName).tag($0)
-                        }
-                    }
-                    VStack(alignment: .leading) {
-                        LabeledContent("Icon Size", value: "\(Int(dock.appearance.iconSize)) px")
-                        Slider(value: Binding(
-                            get: { dock.appearance.iconSize },
-                            set: { controller.setIconSize(dockID, $0) }), in: 24...128, step: 4)
-                    }
-                    Toggle("Magnification", isOn: Binding(
-                        get: { dock.appearance.magnification },
-                        set: { controller.setMagnification(dockID, $0) }))
-
-                    if dock.appearance.magnification {
-                        VStack(alignment: .leading) {
-                            LabeledContent("Magnification Size",
-                                           value: String(format: "%.1f×", dock.appearance.magnificationScale))
-                            Slider(value: Binding(
-                                get: { dock.appearance.magnificationScale },
-                                set: { controller.setMagnificationScale(dockID, $0) }), in: 1.1...2.2, step: 0.1)
-                        }
-                        .help("How large icons grow under the cursor")
-                    }
-                    VStack(alignment: .leading) {
-                        LabeledContent("Corner Radius", value: "\(Int(dock.appearance.cornerRadius)) px")
-                        Slider(value: Binding(
-                            get: { dock.appearance.cornerRadius },
-                            set: { controller.setCornerRadius(dockID, $0) }), in: 0...40, step: 1)
-                    }
-                    if dock.appearance.style != .minimal {
-                        VStack(alignment: .leading) {
-                            LabeledContent("Background Opacity", value: "\(Int(dock.appearance.backgroundOpacity * 100))%")
-                            Slider(value: Binding(
-                                get: { dock.appearance.backgroundOpacity },
-                                set: { controller.setBackgroundOpacity(dockID, $0) }), in: 0.2...1, step: 0.05)
-                        }
-                    }
-                    HStack {
-                        Text("Tint")
-                        Spacer()
-                        ForEach(tints, id: \.0) { name, hex in
-                            Circle()
-                                .fill(hex.flatMap { Color(dockHex: $0) } ?? Color.secondary.opacity(0.25))
-                                .frame(width: 18, height: 18)
-                                .overlay(Circle().stroke(dock.appearance.tintHex == hex ? Color.primary : .clear, lineWidth: 2))
-                                .onTapGesture { controller.setTint(dockID, hex) }
-                                .help(name)
-                        }
-                    }
                 }
 
-                Section("Motion") {
-                    Picker("Hover", selection: Binding(
-                        get: { dock.appearance.hoverEffect }, set: { controller.setHoverEffect(dockID, $0) })) {
-                        Text("Grow").tag(Appearance.HoverEffect.grow)
-                        Text("Lift").tag(Appearance.HoverEffect.lift)
-                        Text("Glow").tag(Appearance.HoverEffect.glow)
-                        Text("None").tag(Appearance.HoverEffect.none)
-                    }
-                    .pickerStyle(.segmented)
-                    Picker("App Launch", selection: Binding(
-                        get: { dock.appearance.launchEffect }, set: { controller.setLaunchEffect(dockID, $0) })) {
-                        Text("Bounce").tag(Appearance.LaunchEffect.bounce)
-                        Text("Pulse").tag(Appearance.LaunchEffect.pulse)
-                        Text("None").tag(Appearance.LaunchEffect.none)
-                    }
-                    .pickerStyle(.segmented)
-                    VStack(alignment: .leading) {
-                        LabeledContent("Speed", value: dock.appearance.motionSpeed < 0.9 ? "Relaxed" : dock.appearance.motionSpeed > 1.2 ? "Snappy" : "Normal")
-                        Slider(value: Binding(get: { dock.appearance.motionSpeed }, set: { controller.setMotionSpeed(dockID, $0) }),
-                               in: 0.5...2, step: 0.1)
-                    }
-                    Text("Animations are skipped when Reduce Motion is on in macOS Accessibility settings.")
-                        .font(.caption).foregroundStyle(.secondary)
+                if tab.page == .appearance {
+                    AppearanceSettingsSections(controller: controller, dockID: dockID, dock: dock)
                 }
 
+                if tab.page == .items {
                 Section {
                     List {
                         ForEach(Array(dock.items.enumerated()), id: \.offset) { index, item in
@@ -272,6 +251,8 @@ struct DockSettingsView: View {
                     HStack {
                         Menu {
                             Button("App, File, or Folder…") { browseAndAddItems() }
+                            Button("App Folder…") { browseAndAddItems(appFolder: true) }
+                                .help("Several apps behind one icon, with Open All and Quit All")
                             Divider()
                             Button("Separator") { controller.appendItem(dockID, .separator) }
                             Button("Spacer") { controller.appendItem(dockID, .spacer(points: 24)) }
@@ -292,18 +273,11 @@ struct DockSettingsView: View {
                 } header: {
                     Text("Items")
                 } footer: {
-                    Text("Drag to reorder. You can also drag icons directly on the dock, drop files from Finder onto it, and right-click items there to add or remove separators.")
+                    Text(dock.mirrorsSystemDock
+                         ? "Synced with the macOS Dock: apps you add, remove or reorder here change there too."
+                         : "Drag to reorder. You can also drag icons on the Dock itself, drop files from Finder onto it, and right-click items there for more.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-
-                Section {
-                    HStack {
-                        Button("Duplicate Dock") {
-                            if let id = controller.duplicateDock(dockID) { SettingsTabModel.shared.selection = .dock(id) }
-                        }
-                        Spacer()
-                        Button("Delete Dock", role: .destructive) { controller.deleteDock(dockID) }
-                    }
                 }
             }
             .formStyle(.grouped)
@@ -314,17 +288,24 @@ struct DockSettingsView: View {
     /// Open-panel flow for "Add Item ▸ App, File, or Folder…". Apps become app
     /// items, other folders become folder stacks, files become file items —
     /// the same classification as dropping from Finder.
-    private func browseAndAddItems() {
+    /// `appFolder`: the chosen apps become one app folder instead of separate items.
+    private func browseAndAddItems(appFolder: Bool = false) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = !appFolder
         panel.allowsMultipleSelection = true
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.message = "Choose apps, files, or folders to add to this dock."
+        panel.message = appFolder ? "Choose two or more apps for the new app folder."
+            : "Choose apps, files, or folders to add to this dock."
+        if appFolder { panel.allowedContentTypes = [.application] }
         panel.prompt = "Add to Dock"
         // treatsFilePackagesAsDirectories stays false so .app bundles select whole.
         let finish: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK else { return }
+            if appFolder {
+                DockItemOps.group(name: "Apps", apps: panel.urls.map(\.path)).map { controller.appendItem(dockID, $0) }
+                return
+            }
             for url in panel.urls {
                 controller.appendItem(dockID, DockItemOps.item(forDroppedPath: url.path))
             }
@@ -421,12 +402,16 @@ private struct ItemRow: View {
             Image(systemName: "poweron").foregroundStyle(.secondary)
         case .spacer:
             Image(systemName: "arrow.left.and.right").foregroundStyle(.secondary)
+        case .action(let action) where action.kind == .launchApp && action.symbol == nil:
+            Image(nsImage: NSWorkspace.shared.icon(forFile: action.value)).resizable()
         case .action(let action):
             Image(systemName: action.symbol ?? "bolt.circle.fill")
         case .runningAppsZone:
             Image(systemName: "circle.dashed").foregroundStyle(.secondary)
         case .widget(let kind):
             Image(systemName: kind.symbol)
+        case .appGroup:
+            Image(systemName: "square.grid.2x2")
         }
     }
 
@@ -440,12 +425,20 @@ private struct ItemRow: View {
             return "Separator"
         case .spacer(let points):
             return "Spacer (\(Int(points)) pt)"
+        case .action(let action) where action.kind == .launchApp:
+            let args = (action.arguments ?? []).joined(separator: " ")
+            let name = action.label ?? ((action.value as NSString).lastPathComponent as NSString).deletingPathExtension
+            return args.isEmpty ? "\(name) (copy)" : "\(name) (\(args))"
+        case .action(let action) where QuickLink.isQuickLink(action):
+            return "\(action.label ?? action.value) (Quicklink, asks for text)"
         case .action(let action):
             return action.label ?? action.value
         case .runningAppsZone:
             return "Running Apps"
         case .widget(let kind):
             return kind.displayName
+        case .appGroup(let name, let apps):
+            return "\(name) (\(apps.count) apps)"
         }
     }
 }
@@ -463,12 +456,13 @@ private struct ContentUnavailableViewCompat: View {
 final class SettingsWindowController {
     private var window: NSWindow?
 
-    func show(controller: DockmanController) {
+    func show(controller: DockmanController, dockID: UUID? = nil) {
+        if let dockID { SettingsTabModel.shared.selection = .dock(dockID) }
         if window == nil {
             let hosting = NSHostingController(rootView: SettingsRootView(controller: controller))
             let w = NSWindow(contentViewController: hosting)
             w.title = "Dockman Settings"
-            w.styleMask = [.titled, .closable, .miniaturizable]
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             w.setContentSize(NSSize(width: 700, height: 540))
             w.isReleasedWhenClosed = false
             w.center()

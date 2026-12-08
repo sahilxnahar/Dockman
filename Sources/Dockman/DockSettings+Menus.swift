@@ -51,6 +51,41 @@ extension DockSettingsView {
         }
     }
 
+    /// "Show windows as": icons, or a taskbar of labelled window chips (row Docks only).
+    @ViewBuilder func taskbarSection(_ dock: DockModel) -> some View {
+        let prefs = dock.behavior.taskbar
+        let set: (@escaping (inout TaskbarPrefs) -> Void) -> Void = { change in
+            controller.mutate(dockID) { change(&$0.behavior.taskbar) }
+        }
+        Section {
+            Picker("Show Windows As", selection: SwiftUI.Binding(get: { prefs.show }, set: { v in set { $0.show = v } })) {
+                Text("Icons").tag(TaskbarPrefs.Show.icons)
+                Text("Taskbar").tag(TaskbarPrefs.Show.taskbar)
+            }
+            if prefs.show == .taskbar {
+                VStack(alignment: .leading) {
+                    LabeledContent("Chip Width", value: "\(Int(prefs.chipWidth)) pt")
+                    Slider(value: SwiftUI.Binding(get: { prefs.chipWidth }, set: { v in set { $0.chipWidth = v } }),
+                           in: TaskbarPrefs.widthRange, step: 10)
+                }
+                .help("Every chip is this wide; they shrink equally when the Dock runs out of room")
+                Toggle("Group windows of the same app into one chip with a count", isOn: SwiftUI.Binding(
+                    get: { prefs.groupByApp }, set: { v in set { $0.groupByApp = v } }))
+                Toggle("Only show windows on the current desktop", isOn: SwiftUI.Binding(
+                    get: { prefs.currentDesktopOnly }, set: { v in set { $0.currentDesktopOnly = v } }))
+                    .help("Off: windows on other desktops show too, dimmed; click one to go there")
+            }
+        } header: {
+            Text("Taskbar")
+        } footer: {
+            if prefs.show == .taskbar && dock.appearance.edge.isVertical {
+                Text("Side Docks show icons. Move this Dock to the top or bottom edge to see window chips.")
+            } else if prefs.show == .taskbar {
+                Text("One chip per window on this Dock's display. Click to bring a window forward; click the front window to minimise it. Needs Accessibility.")
+            }
+        }
+    }
+
     func appName(_ path: String) -> String {
         ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     }

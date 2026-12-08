@@ -95,6 +95,15 @@ public struct Appearance: Codable, Equatable, Sendable {
     public var hoverEffect: HoverEffect
     public var launchEffect: LaunchEffect
     public var motionSpeed: Double
+    /// Your own background, drawn instead of `style`'s slab (nil = the style's look).
+    public enum Fill: String, Codable, Sendable, CaseIterable { case color, gradient, image }
+    public var fill: Fill?
+    /// "#RRGGBB" colours: the solid colour, or the gradient's start and end.
+    public var fillHex: String?
+    public var fillHex2: String?
+    /// Gradient direction in degrees, 0 = left to right, 90 = bottom to top.
+    public var gradientAngle: Double
+    public var imagePath: String?
 
     public static let defaultCornerRadius: Double = 18
     public static let defaultPadding: Double = 10
@@ -126,94 +135,125 @@ public struct Appearance: Codable, Equatable, Sendable {
         hoverEffect = .grow
         launchEffect = .bounce
         motionSpeed = 1
+        gradientAngle = 0
     }
 
     private enum CodingKeys: String, CodingKey {
         case edge, iconSize, style, tintHex, magnification, magnificationScale, padding, edgeGap
         case cornerRadius, backgroundOpacity, floating, floatX, floatY, alignment, locked, rows
         case hoverEffect, launchEffect, motionSpeed
+        case fill, fillHex, fillHex2, gradientAngle, imagePath
     }
 
     // Tolerant decode so configs written before newer fields existed keep the rest.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        edge = try c.decodeIfPresent(Edge.self, forKey: .edge) ?? .bottom
-        iconSize = try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? 52
-        style = try c.decodeIfPresent(Style.self, forKey: .style) ?? .classic
+        // Unknown values fall back and sizes are clamped, so a bad or hostile file can't
+        // crash Dockman on every launch.
+        edge = (try? c.decodeIfPresent(Edge.self, forKey: .edge)) ?? .bottom
+        iconSize = Self.clamp(try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? 52, 16, 256)
+        style = (try? c.decodeIfPresent(Style.self, forKey: .style)) ?? .classic
         tintHex = try c.decodeIfPresent(String.self, forKey: .tintHex)
         magnification = try c.decodeIfPresent(Bool.self, forKey: .magnification) ?? false
-        magnificationScale = try c.decodeIfPresent(Double.self, forKey: .magnificationScale)
-            ?? Appearance.defaultMagnificationScale
-        padding = try c.decodeIfPresent(Double.self, forKey: .padding) ?? Appearance.defaultPadding
-        edgeGap = try c.decodeIfPresent(Double.self, forKey: .edgeGap) ?? Appearance.defaultEdgeGap
-        cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? Appearance.defaultCornerRadius
-        backgroundOpacity = try c.decodeIfPresent(Double.self, forKey: .backgroundOpacity) ?? 1
+        magnificationScale = Self.clamp(try c.decodeIfPresent(Double.self, forKey: .magnificationScale)
+            ?? Appearance.defaultMagnificationScale, 1, 3)
+        padding = Self.clamp(try c.decodeIfPresent(Double.self, forKey: .padding) ?? Appearance.defaultPadding, 0, 64)
+        edgeGap = Self.clamp(try c.decodeIfPresent(Double.self, forKey: .edgeGap) ?? Appearance.defaultEdgeGap, 0, 400)
+        cornerRadius = Self.clamp(try c.decodeIfPresent(Double.self, forKey: .cornerRadius)
+            ?? Appearance.defaultCornerRadius, 0, 128)
+        backgroundOpacity = Self.clamp(try c.decodeIfPresent(Double.self, forKey: .backgroundOpacity) ?? 1, 0, 1)
         floating = try c.decodeIfPresent(Bool.self, forKey: .floating) ?? false
         floatX = min(max(try c.decodeIfPresent(Double.self, forKey: .floatX) ?? 0.5, 0), 1)
         floatY = min(max(try c.decodeIfPresent(Double.self, forKey: .floatY) ?? 0.3, 0), 1)
-        alignment = try c.decodeIfPresent(Alignment.self, forKey: .alignment) ?? .center
+        alignment = (try? c.decodeIfPresent(Alignment.self, forKey: .alignment)) ?? .center
         locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
         rows = min(max(try c.decodeIfPresent(Int.self, forKey: .rows) ?? 1, 1), 4)
         hoverEffect = (try? c.decodeIfPresent(HoverEffect.self, forKey: .hoverEffect)) ?? .grow
         launchEffect = (try? c.decodeIfPresent(LaunchEffect.self, forKey: .launchEffect)) ?? .bounce
         motionSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .motionSpeed) ?? 1, 0.5), 2)
+        fill = try? c.decodeIfPresent(Fill.self, forKey: .fill)
+        fillHex = (try? c.decodeIfPresent(String.self, forKey: .fillHex)).flatMap { Self.isHex($0) ? $0 : nil }
+        fillHex2 = (try? c.decodeIfPresent(String.self, forKey: .fillHex2)).flatMap { Self.isHex($0) ? $0 : nil }
+        gradientAngle = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .gradientAngle)) ?? 0, 0, 360)
+        imagePath = (try? c.decodeIfPresent(String.self, forKey: .imagePath)).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// One-click looks: style + tint + corners + opacity.
-    public struct Theme: Sendable {
-        public let name: String
-        public let style: Style
-        public let tintHex: String?
-        public let cornerRadius: Double
-        public let backgroundOpacity: Double
-    }
-    public static let themes: [Theme] = [
-        Theme(name: "Liquid Glass", style: .liquidGlass, tintHex: nil, cornerRadius: 22, backgroundOpacity: 1),
-        Theme(name: "Frosted", style: .classic, tintHex: nil, cornerRadius: 18, backgroundOpacity: 1),
-        Theme(name: "Midnight", style: .solid, tintHex: "#1C1C2E", cornerRadius: 16, backgroundOpacity: 0.92),
-        Theme(name: "Ocean", style: .liquidGlass, tintHex: "#0A84FF", cornerRadius: 22, backgroundOpacity: 1),
-        Theme(name: "Sunset", style: .solid, tintHex: "#FF6B3D", cornerRadius: 20, backgroundOpacity: 0.85),
-        Theme(name: "Forest", style: .solid, tintHex: "#2E7D4F", cornerRadius: 14, backgroundOpacity: 0.9),
-        Theme(name: "Square", style: .classic, tintHex: nil, cornerRadius: 4, backgroundOpacity: 1),
-        Theme(name: "Pill", style: .classic, tintHex: nil, cornerRadius: 40, backgroundOpacity: 1),
-        Theme(name: "Icons Only", style: .minimal, tintHex: nil, cornerRadius: 18, backgroundOpacity: 1),
-    ]
-
-    public mutating func apply(_ theme: Theme) {
-        style = theme.style
-        tintHex = theme.tintHex
-        cornerRadius = theme.cornerRadius
-        backgroundOpacity = theme.backgroundOpacity
-    }
+    /// NaN-safe clamp for values read from disk.
+    static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { v.isFinite ? min(max(v, lo), hi) : lo }
 }
 
-public enum FolderStyle: String, Codable, Sendable, Equatable { case grid, list }
+/// How a folder's stack opens, and in what order, like the macOS Dock's "View content as"
+/// and "Sort by". Older settings files store just "grid" or "list"; both still load.
+public struct FolderStyle: Codable, Sendable, Equatable {
+    public enum View: String, Codable, Sendable, CaseIterable { case automatic, fan, grid, list }
+    public enum Sort: String, Codable, Sendable, CaseIterable { case name, dateAdded, dateModified, dateCreated, kind }
+    public var view: View
+    public var sort: Sort
+
+    public init(view: View, sort: Sort = .name) { self.view = view; self.sort = sort }
+    public static let grid = FolderStyle(view: .grid)
+    public static let list = FolderStyle(view: .list)
+
+    /// From a macOS Dock folder tile: `showas` 0 automatic, 1 fan, 2 grid, 3 list;
+    /// `arrangement` 1 name, 2 date added, 3 date modified, 4 date created, 5 kind.
+    public static func macDock(showas: Int?, arrangement: Int?) -> FolderStyle {
+        let views: [Int: View] = [0: .automatic, 1: .fan, 2: .grid, 3: .list]
+        let sorts: [Int: Sort] = [1: .name, 2: .dateAdded, 3: .dateModified, 4: .dateCreated, 5: .kind]
+        return FolderStyle(view: showas.flatMap { views[$0] } ?? .automatic,
+                           sort: arrangement.flatMap { sorts[$0] } ?? .name)
+    }
+
+    private enum CodingKeys: String, CodingKey { case view, sort }
+    public init(from decoder: Decoder) throws {
+        if let legacy = try? decoder.singleValueContainer().decode(String.self) {
+            self.init(view: View(rawValue: legacy) ?? .grid)
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(view: (try? c.decodeIfPresent(View.self, forKey: .view)) ?? .grid,
+                  sort: (try? c.decodeIfPresent(Sort.self, forKey: .sort)) ?? .name)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(view, forKey: .view)
+        try c.encode(sort, forKey: .sort)
+    }
+}
 
 /// A scriptable action a Dock item can perform.
 public struct DockAction: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case openURL     // open a URL / deep link via the system
         case command     // a dockman:// command string handled internally
+        case launchApp   // open the app at `value` with `arguments` (a second pin of the same app)
     }
     public var kind: Kind
     public var value: String
     public var label: String?
     public var symbol: String?   // SF Symbol name for the icon
+    /// Command-line arguments for `.launchApp`; nil for other kinds.
+    public var arguments: [String]?
 
-    public init(kind: Kind, value: String, label: String? = nil, symbol: String? = nil) {
+    public init(kind: Kind, value: String, label: String? = nil, symbol: String? = nil, arguments: [String]? = nil) {
         self.kind = kind
         self.value = value
         self.label = label
         self.symbol = symbol
+        self.arguments = arguments
     }
 }
 
-/// A single Dock entry.
 /// Built-in Dock widgets that aren't files or apps.
 public enum WidgetKind: String, Codable, Sendable, CaseIterable {
-    case trash, clock, battery, shelf, recents, clipboard, notes, calendar
+    case trash, clock, battery, shelf, recents, clipboard, notes, calendar, profiles, showDesktop, apps, fileActions, systemStats, desktops
     public var displayName: String {
         switch self {
+        case .profiles:    return "Profile"
+        case .showDesktop: return "Show Desktop"
+        case .apps:        return "Applications"
+        case .fileActions: return "File Actions"
+        case .systemStats: return "System Stats"
+        case .desktops:    return "Desktops"
         case .clipboard: return "Clipboard History"
         case .notes:     return "Quick Notes"
         case .calendar:  return "Next Event"
@@ -227,6 +267,12 @@ public enum WidgetKind: String, Codable, Sendable, CaseIterable {
     public var symbol: String {
         switch self {
         case .clipboard: return "doc.on.clipboard"
+        case .profiles:    return "person.crop.rectangle.stack"
+        case .showDesktop: return "menubar.dock.rectangle"
+        case .apps:        return "square.grid.3x3"
+        case .fileActions: return "square.and.arrow.up.on.square"
+        case .systemStats: return "gauge.with.dots.needle.50percent"
+        case .desktops:    return "square.split.2x2"
         case .notes:     return "note.text"
         case .calendar:  return "calendar"
         case .trash:   return "trash"
@@ -247,6 +293,7 @@ public enum DockItem: Codable, Equatable, Sendable {
     case action(DockAction)
     case runningAppsZone
     case widget(WidgetKind)
+    case appGroup(name: String, apps: [String])   // app folder: Dockman-only, never in the macOS Dock
 
     public var appPath: String? {
         if case let .app(path, _) = self { return path }
@@ -255,17 +302,16 @@ public enum DockItem: Codable, Equatable, Sendable {
     /// Filesystem path for app/file/folder items.
     public var path: String? {
         switch self {
-        case .app(let p, _), .file(let p, _): return p
-        case .folder(let p, _, _): return p
+        case .app(let p, _), .file(let p, _), .folder(let p, _, _): return p
         default: return nil
         }
     }
     public var label: String? {
         switch self {
-        case .app(_, let l), .file(_, let l): return l
-        case .folder(_, let l, _): return l
+        case .app(_, let l), .file(_, let l), .folder(_, let l, _): return l
         case .action(let a): return a.label
         case .widget(let w): return w.displayName
+        case .appGroup(let name, _): return name
         default: return nil
         }
     }
@@ -273,47 +319,6 @@ public enum DockItem: Codable, Equatable, Sendable {
     public var isUserManaged: Bool {
         if case .runningAppsZone = self { return false }
         return true
-    }
-}
-
-/// Behavioral options for a Dock (docs/04 §4.5).
-public struct Behavior: Codable, Equatable, Sendable {
-    /// Show the Dock even on native-fullscreen Spaces (default: hide there).
-    public var showOverFullscreen: Bool
-    /// Hide the Dock off the screen edge until the cursor approaches it.
-    public var autoHide: Bool
-    /// When an app is clicked, move its window onto this Dock's screen (needs Accessibility).
-    public var summonWindows: Bool
-    /// Seconds the cursor must rest at the screen edge before an auto-hidden Dock appears.
-    public var revealDelay: Double
-    /// Folded down to a single button; click it to expand.
-    public var collapsed: Bool
-    /// ⌃⌥ + this digit (1–9) shows/hides the Dock from anywhere; nil = no shortcut.
-    public var hotkeyDigit: Int?
-
-    public init(showOverFullscreen: Bool = false, autoHide: Bool = false, summonWindows: Bool = false,
-                revealDelay: Double = 0, collapsed: Bool = false, hotkeyDigit: Int? = nil) {
-        self.showOverFullscreen = showOverFullscreen
-        self.autoHide = autoHide
-        self.summonWindows = summonWindows
-        self.revealDelay = revealDelay
-        self.collapsed = collapsed
-        self.hotkeyDigit = hotkeyDigit
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case showOverFullscreen, autoHide, summonWindows, revealDelay, collapsed, hotkeyDigit
-    }
-
-    // Tolerant decode so older configs (without newer fields) still load.
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        showOverFullscreen = try c.decodeIfPresent(Bool.self, forKey: .showOverFullscreen) ?? false
-        autoHide = try c.decodeIfPresent(Bool.self, forKey: .autoHide) ?? false
-        summonWindows = try c.decodeIfPresent(Bool.self, forKey: .summonWindows) ?? false
-        revealDelay = min(max(try c.decodeIfPresent(Double.self, forKey: .revealDelay) ?? 0, 0), 2)
-        collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
-        hotkeyDigit = (try c.decodeIfPresent(Int.self, forKey: .hotkeyDigit)).flatMap { (1...9).contains($0) ? $0 : nil }
     }
 }
 
@@ -334,6 +339,12 @@ public struct DockModel: Codable, Equatable, Identifiable, Sendable {
     public var focusModes: [String]
     /// Show only while one of these apps (bundle paths) is frontmost; empty = always.
     public var showForApps: [String]
+    /// Items this version couldn't read; kept so saving doesn't delete them.
+    public var unreadItems: [UnreadItem] = []
+    /// Items shown only while a condition holds, keyed by `DockItem.conditionKey`.
+    public var itemConditions: [String: ItemCondition] = [:]
+    /// Conditions this version couldn't read; kept so saving doesn't delete them.
+    public var unreadConditions: [String: String] = [:]
 
     public init(id: UUID = UUID(), name: String, items: [DockItem],
                 binding: Binding, appearance: Appearance = Appearance(),
@@ -353,7 +364,7 @@ public struct DockModel: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, items, binding, appearance, behavior, enabled, customIcons, mirrorsSystemDock, focusModes, showForApps
+        case id, name, items, binding, appearance, behavior, enabled, customIcons, mirrorsSystemDock, focusModes, showForApps, itemConditions
     }
 
     // Tolerant decoding so configs written by older schema versions (no `behavior`,
@@ -362,7 +373,10 @@ public struct DockModel: Codable, Equatable, Identifiable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
-        items = try c.decode([DockItem].self, forKey: .items)
+        // Items this version can't read (e.g. a widget kind from a newer Dockman) are hidden, not dropped.
+        let stored = try c.decode([LossyItem].self, forKey: .items)
+        items = stored.compactMap(\.item)
+        unreadItems = stored.enumerated().compactMap { i, s in s.raw.map { UnreadItem(index: i, raw: $0) } }
         binding = try c.decode(Binding.self, forKey: .binding)
         appearance = try c.decodeIfPresent(Appearance.self, forKey: .appearance) ?? Appearance()
         behavior = try c.decodeIfPresent(Behavior.self, forKey: .behavior) ?? Behavior()
@@ -371,28 +385,60 @@ public struct DockModel: Codable, Equatable, Identifiable, Sendable {
         mirrorsSystemDock = try c.decodeIfPresent(Bool.self, forKey: .mirrorsSystemDock) ?? false
         focusModes = try c.decodeIfPresent([String].self, forKey: .focusModes) ?? []
         showForApps = try c.decodeIfPresent([String].self, forKey: .showForApps) ?? []
+        (itemConditions, unreadConditions) = ItemCondition.split(try? c.decodeIfPresent([String: String].self, forKey: .itemConditions))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(storedItems(), forKey: .items)
+        try c.encode(binding, forKey: .binding)
+        try c.encode(appearance, forKey: .appearance)
+        try c.encode(behavior, forKey: .behavior)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(customIcons, forKey: .customIcons)
+        try c.encode(mirrorsSystemDock, forKey: .mirrorsSystemDock)
+        try c.encode(focusModes, forKey: .focusModes)
+        try c.encode(showForApps, forKey: .showForApps)
+        try c.encode(ItemCondition.merged(itemConditions, unreadConditions), forKey: .itemConditions)
     }
 }
 
+/// How Dockman relates to the built-in macOS Dock, chosen on first launch.
+public enum DockmanMode: String, Codable, Sendable, CaseIterable {
+    /// Hide the macOS Dock and show a Dockman Dock that mirrors it live.
+    case replace
+    /// Keep the macOS Dock; Dockman only adds tools and any extra Docks you create.
+    case addOn
+}
+
 public struct GlobalSettings: Codable, Equatable, Sendable {
+    /// nil until the user picks a mode in the welcome window.
+    public var mode: DockmanMode?
     public var launchAtLogin: Bool
     public var hideSystemDock: Bool
     /// The system Dock's `autohide` value before we hid it, so we can restore exactly.
     public var priorDockAutohide: Bool?
+    /// Docks that Replace mode switched off, so switching back to Keep turns them on again.
+    public var pausedByReplace: [UUID]
     /// The first-run welcome guide has been shown.
     public var onboardingShown: Bool
     /// Accessibility: shared by every Dock.
     public var access: AccessPrefs
+    /// Changeable keyboard shortcuts.
+    public var shortcuts = ShortcutPrefs()
 
     public init(launchAtLogin: Bool = false, hideSystemDock: Bool = false, priorDockAutohide: Bool? = nil) {
         self.launchAtLogin = launchAtLogin
         self.hideSystemDock = hideSystemDock
         self.priorDockAutohide = priorDockAutohide
+        pausedByReplace = []
         onboardingShown = false
         access = AccessPrefs()
     }
 
-    private enum CodingKeys: String, CodingKey { case launchAtLogin, hideSystemDock, priorDockAutohide, onboardingShown, access }
+    private enum CodingKeys: String, CodingKey { case mode, launchAtLogin, hideSystemDock, priorDockAutohide, pausedByReplace, onboardingShown, access, shortcuts }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -401,6 +447,10 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         priorDockAutohide = try c.decodeIfPresent(Bool.self, forKey: .priorDockAutohide)
         onboardingShown = try c.decodeIfPresent(Bool.self, forKey: .onboardingShown) ?? false
         access = try c.decodeIfPresent(AccessPrefs.self, forKey: .access) ?? AccessPrefs()
+        shortcuts = (try? c.decodeIfPresent(ShortcutPrefs.self, forKey: .shortcuts)) ?? ShortcutPrefs()
+        // Lenient: an unknown mode (e.g. from a newer version) means "ask again", not "lose every Dock".
+        mode = (try? c.decodeIfPresent(DockmanMode.self, forKey: .mode)) ?? nil
+        pausedByReplace = (try? c.decodeIfPresent([UUID].self, forKey: .pausedByReplace)) ?? []
     }
 }
 

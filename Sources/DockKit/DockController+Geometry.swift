@@ -22,8 +22,9 @@ extension DockController {
         case .right:  return NSRect(x: s.maxX - t, y: revealed.minY - 8, width: t, height: revealed.height + 16)
         }
     }
-    static func frame(for appearance: Appearance, size: NSSize, screenFrame f: NSRect) -> NSRect {
-        let margin = CGFloat(appearance.edgeGap)
+    /// `attached`: a window touches the Dock, so it sits flush against its edge (gap 0).
+    static func frame(for appearance: Appearance, size: NSSize, screenFrame f: NSRect, attached: Bool = false) -> NSRect {
+        let margin = attached ? 0 : CGFloat(appearance.edgeGap)
         // Never let the Dock exceed its own display, or it would spill onto an
         // adjacent one (one desktop's dock must never appear on another).
         let w = min(size.width, f.width)
@@ -34,7 +35,7 @@ extension DockController {
                           y: f.minY + (f.height - h) * appearance.floatY, width: w, height: h)
         }
         // Position along the edge: start = left (horizontal) or top (vertical).
-        let inset = max(margin, 8)
+        let inset = max(CGFloat(appearance.edgeGap), 8)   // along the edge: unchanged by attaching
         let x: CGFloat, y: CGFloat
         switch appearance.alignment {
         case .start:  x = f.minX + inset;          y = f.maxY - inset - h

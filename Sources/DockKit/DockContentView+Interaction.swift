@@ -38,7 +38,11 @@ extension DockContentView {
         if cell.item == .widget(.shelf) {
             menu.addItem(withTitle: "Clear Shelf", action: #selector(ctxClearShelf), keyEquivalent: "")
         }
-        if cell.item == .widget(.trash) { addEjectMenu(to: menu) }
+        if cell.item == .widget(.trash) {
+            menu.addItem(withTitle: "Open Trash", action: #selector(ctxOpenTrash), keyEquivalent: "")
+            menu.addItem(withTitle: "Empty Trash…", action: #selector(ctxEmptyTrash), keyEquivalent: "")
+            addEjectMenu(to: menu)
+        }
         if let app = Self.runningApp(for: cell.item), let appPath = cell.item.appPath {
             menu.addItem(.separator())
             addAppSection(to: menu, app: app, appPath: appPath)
@@ -247,6 +251,8 @@ extension DockContentView {
     @objc func ctxRedo() { DockUndo.redo?() }
 
     @objc func ctxClearShelf() { DockWidgets.clearShelf() }
+    @objc func ctxOpenTrash() { DockWidgets.open(.trash) }
+    @objc func ctxEmptyTrash() { DockWidgets.emptyTrash() }
 
     static func runningApp(for item: DockItem) -> NSRunningApplication? {
         guard let path = item.appPath else { return nil }

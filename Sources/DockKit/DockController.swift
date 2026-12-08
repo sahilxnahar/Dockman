@@ -178,6 +178,10 @@ public final class DockController {
                 panel.contentView?.layer?.sublayerTransform = CATransform3DIdentity
             }
             panel.isMovableByWindowBackground = model.appearance.floating && !model.appearance.locked
+            // Behind windows: on the desktop like a widget, so app windows cover it instead of the reverse.
+            panel.level = model.appearance.floating && model.behavior.extras.behindWindows
+                ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+                : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
             observeFloatingMoves(panel, uuid: uuid)
 
             // All-spaces docks use the public path; pinned docks omit it.
@@ -289,19 +293,25 @@ public final class DockController {
         moveObservers[uuid] = NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification, object: panel, queue: .main
         ) { [weak self, weak panel] _ in
-            guard let self, let panel, self.model.appearance.floating,
-                  let f = self.screen(for: uuid)?.frame else { return }
+            guard let self, let panel, self.model.appearance.floating else { return }
+            // A Dock kept to one display follows a drag onto another display.
+            let centre = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+            let dropped = NSScreen.screens.first { $0.frame.contains(centre) }
+            let newUUID = dropped.flatMap(Self.uuid(for:))
+            let switching = newUUID != nil && newUUID != uuid && self.model.binding.displayUUIDs == [uuid]
+            guard let f = (switching ? dropped : self.screen(for: uuid))?.frame else { return }
             let x = f.width > panel.frame.width ? (panel.frame.minX - f.minX) / (f.width - panel.frame.width) : 0.5
             let y = f.height > panel.frame.height ? (panel.frame.minY - f.minY) / (f.height - panel.frame.height) : 0.5
             let fx = min(max(Double(x), 0), 1), fy = min(max(Double(y), 0), 1)
             // Our own setFrame lands exactly on the saved spot: ignore it.
-            guard abs(fx - self.model.appearance.floatX) > 0.001 || abs(fy - self.model.appearance.floatY) > 0.001 else { return }
+            guard switching || abs(fx - self.model.appearance.floatX) > 0.001 || abs(fy - self.model.appearance.floatY) > 0.001 else { return }
             self.floatSave?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 var edited = self.model
                 edited.appearance.floatX = fx
                 edited.appearance.floatY = fy
+                if switching, let newUUID { edited.binding.displayUUIDs = [newUUID] }
                 self.model = edited
                 self.onModelEdited?(edited)
             }
@@ -446,6 +456,8 @@ public final class DockController {
         if !binding.displayUUIDs.isEmpty {
             allowed = allowed.filter { uuids[$0].map(binding.displayUUIDs.contains) ?? false }
         }
+        // Every chosen display unplugged: one Dock on the main screen rather than none at all.
+        if allowed.isEmpty, !uuids.isEmpty { allowed = [mainIndex.flatMap { uuids.indices.contains($0) ? $0 : nil } ?? 0] }
         guard binding.mode == .spaces, !spansDisplays else { return allowed }
         let owners = Set(binding.spaces.compactMap(\.displayUUID))
         guard !owners.isEmpty else { return allowed }

@@ -53,6 +53,27 @@ enum SystemDock {
         MacDockPrefs.hideArgs.forEach(defaultsWrite)
         restartDock()
         startCrashWatcher()
+        installGuard()
+    }
+
+    /// A launchd job that brings the Dock back even after a log-out or restart without Dockman
+    /// (the crash watcher dies with the session). It exists only while the Dock is hidden.
+    private static var guardPath: String {
+        NSHomeDirectory() + "/Library/LaunchAgents/\(MacDockPrefs.guardLabel).plist"
+    }
+    private static func installGuard() {
+        guard let saved else { return }
+        let plist = MacDockPrefs.guardPlist(restore: MacDockPrefs.restoreArgs(saved), plistPath: guardPath)
+        let url = URL(fileURLWithPath: guardPath)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (plist as NSDictionary).write(to: url, atomically: true) else { return }
+        let domain = "gui/\(getuid())"
+        run("/bin/launchctl", ["bootout", "\(domain)/\(MacDockPrefs.guardLabel)"])   // reload with today's settings
+        run("/bin/launchctl", ["bootstrap", domain, guardPath])
+    }
+    private static func removeGuard() {
+        run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(MacDockPrefs.guardLabel)"])
+        try? FileManager.default.removeItem(atPath: guardPath)
     }
 
     /// One watcher per hide: if Dockman dies without restoring, it puts the Dock back.
@@ -75,6 +96,7 @@ enum SystemDock {
         saved = nil
         watcher?.terminate()
         watcher = nil
+        removeGuard()
         UserDefaults.standard.removeObject(forKey: priorSizeKey)
         UserDefaults.standard.removeObject(forKey: priorMagnifyKey)
         restartDock()

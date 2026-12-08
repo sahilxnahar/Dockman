@@ -54,11 +54,28 @@ public enum MacDockPrefs {
     public static func watcherScript(pid: Int32, restore: [[String]]) -> String {
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let writes = restore.map { "/usr/bin/defaults " + $0.map(quote).joined(separator: " ") }
-        return (["while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 2; done",
-                 "[ \"$(/usr/bin/defaults read com.apple.dock autohide-delay 2>/dev/null)\" = \"\(Int(hiddenDelay))\" ] || exit 0",
-                 // Any dockman by process name (other path, translocated, extra args) counts, except a --selftest run.
-                 "for p in $(/usr/bin/pgrep -x dockman); do /bin/ps -o args= -p $p | /usr/bin/grep -q -- --selftest || exit 0; done"]
-                + writes + ["/usr/bin/killall Dock"]).joined(separator: "\n")
+        return (["while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 2; done"] + restoreIfOrphaned(writes, onDone: []))
+            .joined(separator: "\n")
+    }
+
+    /// The steps both safety nets share: stop unless the hide marker is still set and no Dockman
+    /// runs, else put the Dock back and run `onDone`.
+    private static func restoreIfOrphaned(_ writes: [String], onDone: [String]) -> [String] {
+        ["[ \"$(/usr/bin/defaults read com.apple.dock autohide-delay 2>/dev/null)\" = \"\(Int(hiddenDelay))\" ] || { \((onDone + ["exit 0"]).joined(separator: "; ")); }",
+         // Any dockman by process name (other path, translocated, extra args) counts, except a --selftest run.
+         "for p in $(/usr/bin/pgrep -x dockman); do /bin/ps -o args= -p $p | /usr/bin/grep -q -- --selftest || exit 0; done"]
+            + writes + ["/usr/bin/killall Dock"] + onDone
+    }
+
+    /// The launchd job that outlives a log-out or restart: while Dockman has the Dock hidden it runs
+    /// every 30 s and, once Dockman is gone, puts the Dock back, then deletes and unloads itself.
+    public static let guardLabel = "xyz.waqas.dockman.dockguard"
+    public static func guardPlist(restore: [[String]], plistPath: String) -> [String: Any] {
+        func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let writes = restore.map { "/usr/bin/defaults " + $0.map(quote).joined(separator: " ") }
+        let cleanup = ["/bin/rm -f \(quote(plistPath))", "/bin/launchctl bootout gui/$(/usr/bin/id -u)/\(guardLabel)"]
+        return ["Label": guardLabel, "StartInterval": 30, "RunAtLoad": false,
+                "ProgramArguments": ["/bin/sh", "-c", restoreIfOrphaned(writes, onDone: cleanup).joined(separator: "\n")]]
     }
 
     public static func restoreArgs(_ saved: Saved) -> [[String]] {

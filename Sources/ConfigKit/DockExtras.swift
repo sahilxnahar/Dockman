@@ -24,12 +24,14 @@ public struct DockExtras: Codable, Equatable, Sendable {
     public var attachWhenTouched = false
     /// Trackpad gestures: swipe on an app icon (up: its windows, down: hide), pinch the Dock for all apps.
     public var iconSwipes = false
+    /// A floating Dock sits on the desktop, behind app windows, like a widget.
+    public var behindWindows = false
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case magnifySpread, middleClick, dotPerWindow, groupRunningApps, previewTrigger, smartBadges
-        case attachWhenTouched, iconSwipes
+        case attachWhenTouched, iconSwipes, behindWindows
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -42,6 +44,7 @@ public struct DockExtras: Codable, Equatable, Sendable {
         smartBadges = (try? c.decodeIfPresent(Bool.self, forKey: .smartBadges)) ?? true
         attachWhenTouched = (try? c.decodeIfPresent(Bool.self, forKey: .attachWhenTouched)) ?? false
         iconSwipes = (try? c.decodeIfPresent(Bool.self, forKey: .iconSwipes)) ?? false
+        behindWindows = (try? c.decodeIfPresent(Bool.self, forKey: .behindWindows)) ?? false
     }
 }
 

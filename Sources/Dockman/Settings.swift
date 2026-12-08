@@ -61,7 +61,7 @@ struct SettingsRootView: View {
                     Button("New Left Dock") { controller.newDock(on: .left) }
                     Button("New Right Dock") { controller.newDock(on: .right) }
                     Divider()
-                    Button("New Dock on Current Desktop") { controller.newDockHere() }
+                    Button("New Floating Dock") { controller.newDockHere() }
                 } label: { Image(systemName: "plus") }
                 .help("Add a dock: on the left or right edge of every desktop, or on this desktop")
             }
@@ -213,6 +213,10 @@ struct DockSettingsView: View {
                     Toggle("Floating island (drag anywhere)", isOn: Binding(
                         get: { dock.appearance.floating }, set: { controller.setFloating(dockID, $0) }))
                         .help("Drag the dock's background to move it. Position still sets row vs column and which side labels open.")
+                    Toggle("Keep behind windows", isOn: Binding(
+                        get: { dock.behavior.extras.behindWindows }, set: { controller.setBehindWindows(dockID, $0) }))
+                        .disabled(!dock.appearance.floating)
+                        .help("Sit on the desktop like a widget: app windows cover the dock instead of the dock covering them")
                     Stepper(value: Binding(get: { dock.appearance.rows }, set: { controller.setRows(dockID, $0) }), in: 1...4) {
                         LabeledContent(dock.appearance.edge.isVertical ? "Columns" : "Rows", value: "\(dock.appearance.rows)")
                     }

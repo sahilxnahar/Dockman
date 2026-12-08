@@ -29,11 +29,27 @@ final class P0Tests: XCTestCase {
         let script = MacDockPrefs.watcherScript(pid: 4242, restore: [["write", "com.apple.dock", "tilesize", "-float", "61"],
                                                                      ["write", "x", "it's"]])
         XCTAssertTrue(script.hasPrefix("while /bin/kill -0 4242"))
-        XCTAssertTrue(script.contains("= \"1000\" ] || exit 0"))
+        XCTAssertTrue(script.contains("= \"1000\" ] || { exit 0; }"))
         XCTAssertTrue(script.contains("pgrep -x dockman); do /bin/ps -o args= -p $p | /usr/bin/grep -q -- --selftest || exit 0; done"))
         XCTAssertTrue(script.contains("/usr/bin/defaults 'write' 'com.apple.dock' 'tilesize' '-float' '61'"))
         XCTAssertTrue(script.contains("'it'\\''s'"))
         XCTAssertTrue(script.hasSuffix("/usr/bin/killall Dock"))
+    }
+
+    func testDockGuardRestoresThenRemovesItselfOnlyWhenDockmanIsGone() {
+        let plist = MacDockPrefs.guardPlist(restore: [["write", "com.apple.dock", "autohide", "-bool", "true"]],
+                                            plistPath: "/Users/x/Library/LaunchAgents/g.plist")
+        XCTAssertEqual(plist["Label"] as? String, MacDockPrefs.guardLabel)
+        XCTAssertEqual(plist["StartInterval"] as? Int, 30)
+        XCTAssertEqual(plist["RunAtLoad"] as? Bool, false)
+        let script = try! XCTUnwrap((plist["ProgramArguments"] as? [String])?.last)
+        let lines = script.components(separatedBy: "\n")
+        // No marker: just clean up. Marker set: stop while any Dockman runs, else restore then clean up.
+        XCTAssertTrue(lines[0].hasSuffix("|| { /bin/rm -f '/Users/x/Library/LaunchAgents/g.plist'; /bin/launchctl bootout gui/$(/usr/bin/id -u)/xyz.waqas.dockman.dockguard; exit 0; }"))
+        XCTAssertTrue(lines[1].contains("pgrep -x dockman"))
+        XCTAssertEqual(lines[2], "/usr/bin/defaults 'write' 'com.apple.dock' 'autohide' '-bool' 'true'")
+        XCTAssertEqual(lines[3], "/usr/bin/killall Dock")
+        XCTAssertEqual(lines.last, "/bin/launchctl bootout gui/$(/usr/bin/id -u)/xyz.waqas.dockman.dockguard")
     }
 
     func testZoneReservesRoomForPinnedItemsAfterIt() {

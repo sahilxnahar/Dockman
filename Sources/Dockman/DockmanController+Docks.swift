@@ -74,10 +74,18 @@ extension DockmanController {
         if on, !AXWindowControl.isTrusted { AXWindowControl.requestTrust() }
     }
 
+    /// A small floating Dock where the pointer is, on every desktop: drag it anywhere afterwards.
     func newDockHere() {
         var dock = makeDefaultDock(name: "Dock \(config.docks.count + 1)")
-        if let ref = currentSpaceRef() {
-            dock.binding = Binding(mode: .spaces, spaces: [ref])
+        dock.appearance.floating = true
+        dock.appearance.iconSize = 40
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        // Only on this display; dragging it to another display moves it there.
+        dock.binding = Binding(mode: .allSpaces, displayUUIDs: screen.flatMap(DockController.uuid(for:)).map { [$0] } ?? [])
+        if let f = screen?.visibleFrame, f.width > 0, f.height > 0 {
+            dock.appearance.floatX = min(max((mouse.x - f.minX) / f.width, 0), 1)
+            dock.appearance.floatY = min(max((mouse.y - f.minY) / f.height, 0), 1)
         }
         recordUndo()
         config.docks.append(dock)

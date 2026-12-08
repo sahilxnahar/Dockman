@@ -132,4 +132,16 @@ final class MacDockPrefsTests: XCTestCase {
         XCTAssertEqual(DockController.targetScreenIndices(uuids: ["BENQ", "BUILTIN"], binding: b,
                                                           spansDisplays: false, mainIndex: 0), [1])
     }
+
+    func testDockKeptToAnUnpluggedDisplayMovesToTheMainScreen() {
+        var b = Binding.allSpaces; b.displayUUIDs = ["GONE"]
+        XCTAssertEqual(DockController.targetScreenIndices(uuids: ["BENQ", "BUILTIN"], binding: b,
+                                                          spansDisplays: false, mainIndex: 1), [1])
+    }
+
+    func testBehindWindowsIsOffForOldConfigsAndRoundTrips() throws {
+        XCTAssertFalse(try JSONDecoder().decode(DockExtras.self, from: Data("{}".utf8)).behindWindows)
+        var e = DockExtras(); e.behindWindows = true
+        XCTAssertTrue(try JSONDecoder().decode(DockExtras.self, from: JSONEncoder().encode(e)).behindWindows)
+    }
 }

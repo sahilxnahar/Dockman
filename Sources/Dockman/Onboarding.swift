@@ -25,12 +25,12 @@ private struct WelcomeView: View {
                 .padding(.top, 4)
 
             HStack(alignment: .top, spacing: 16) {
+                ModeOption(mode: .addOn, selection: $model.mode,
+                           title: "Keep my Dock",
+                           detail: "Your Mac's Dock stays as it is. Add small floating Docks and place them anywhere on screen. Dockman runs quietly in the menu bar.")
                 ModeOption(mode: .replace, selection: $model.mode,
                            title: "Replace and sync",
                            detail: "Dockman takes over with the same apps as your Dock, kept in sync. Hides itself until you need it. Quit Dockman and your Mac's Dock comes back.")
-                ModeOption(mode: .addOn, selection: $model.mode,
-                           title: "Keep my Dock",
-                           detail: "Your Mac's Dock stays as it is. Dockman adds extra Docks only when you create them, and runs quietly in the menu bar.")
             }
             .padding(.top, 24)
 

@@ -70,7 +70,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         addItem(to: menu, title: "Settings…", key: ",", action: #selector(openSettings))
         addItem(to: menu, title: "Welcome Guide", key: "", action: #selector(showWelcome))
-        addItem(to: menu, title: "New Dock on This Desktop", key: "n", action: #selector(newDock))
+        addItem(to: menu, title: "New Floating Dock", key: "n", action: #selector(newDock))
         addItem(to: menu, title: "New Copy of the macOS Dock", key: "", action: #selector(newSystemDockCopy))
         let login = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self

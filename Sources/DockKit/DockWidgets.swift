@@ -299,6 +299,24 @@ public enum DockWidgets {
         q.start()
     }
 
+    /// Empty the user's Trash after a confirmation, as Finder does. Deletion runs off the main thread.
+    static func emptyTrash() {
+        guard let dir = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first else { NSSound.beep(); return }
+        let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        guard !items.isEmpty else { NSSound.beep(); return }
+        let alert = NSAlert()
+        alert.messageText = "Are you sure you want to permanently erase the \(items.count) item\(items.count == 1 ? "" : "s") in the Trash?"
+        alert.informativeText = "You can't undo this action."
+        alert.addButton(withTitle: "Empty Trash")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            items.forEach { try? FileManager.default.removeItem(at: $0) }
+            DispatchQueue.main.async { DockSound.play(.remove) }
+        }
+    }
+
     // MARK: Click actions
 
     static func open(_ kind: WidgetKind) {

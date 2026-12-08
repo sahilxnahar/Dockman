@@ -14,6 +14,7 @@ extension DockmanController {
     func setRows(_ id: UUID, _ n: Int) { mutate(id) { $0.appearance.rows = min(max(n, 1), 4) } }
     func setLocked(_ id: UUID, _ on: Bool) { mutate(id) { $0.appearance.locked = on } }
     func setFloating(_ id: UUID, _ on: Bool) { mutate(id) { $0.appearance.floating = on } }
+    func setBehindWindows(_ id: UUID, _ on: Bool) { mutate(id) { $0.behavior.extras.behindWindows = on } }
     func setBinding(_ id: UUID, _ binding: Binding) { mutate(id) { $0.binding = binding } }
     func setDockAllSpaces(_ id: UUID) { mutate(id) { $0.binding = .allSpaces } }
     func setEnabled(_ id: UUID, _ on: Bool) { mutate(id) { $0.enabled = on } }

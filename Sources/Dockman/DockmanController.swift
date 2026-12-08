@@ -141,38 +141,6 @@ final class DockmanController: ObservableObject {
         }
     }
 
-    // MARK: - Launch at login (SMAppService)
-
-    var isLoginItemEnabled: Bool { SMAppService.mainApp.status == .enabled }
-
-    /// Re-assert the saved preference against the actual system state on launch.
-    private func syncLoginItem() {
-        let status = SMAppService.mainApp.status
-        NSLog("Dockman: login-item status = \(status.rawValue) (pref=\(config.global.launchAtLogin))")
-        if config.global.launchAtLogin, status != .enabled {
-            try? SMAppService.mainApp.register()
-        } else if !config.global.launchAtLogin, status == .enabled {
-            try? SMAppService.mainApp.unregister()
-        }
-    }
-
-    func toggleLaunchAtLogin() {
-        let enable = !isLoginItemEnabled
-        do {
-            if enable { try SMAppService.mainApp.register() }
-            else      { try SMAppService.mainApp.unregister() }
-            config.global.launchAtLogin = enable
-            try? store.save(config)
-        } catch {
-            NSLog("Dockman: login-item toggle failed: \(error.localizedDescription)")
-            // requiresApproval → point the user to System Settings.
-            if SMAppService.mainApp.status == .requiresApproval {
-                SMAppService.openSystemSettingsLoginItems()
-            }
-        }
-        onStateChanged?()
-    }
-
     func stop() {
         monitor.stop()
         activity.stop()

@@ -1,4 +1,6 @@
+import AppKit
 import ConfigKit
+import ServiceManagement
 import DockKit
 import Foundation
 
@@ -96,5 +98,51 @@ extension DockmanController {
         guard let work = Self.pendingMirrorWrite, !work.isCancelled else { return }
         Self.pendingMirrorWrite = nil
         work.perform()
+    }
+}
+
+extension DockmanController {
+    // MARK: - Launch at login (SMAppService)
+
+    var isLoginItemEnabled: Bool { SMAppService.mainApp.status == .enabled }
+
+    /// Re-assert the saved preference against the actual system state on launch.
+    func syncLoginItem() {
+        let status = SMAppService.mainApp.status
+        NSLog("Dockman: login-item status = \(status.rawValue) (pref=\(config.global.launchAtLogin))")
+        if config.global.launchAtLogin, status != .enabled {
+            try? SMAppService.mainApp.register()
+        } else if !config.global.launchAtLogin, status == .enabled {
+            try? SMAppService.mainApp.unregister()
+        }
+    }
+
+    func toggleLaunchAtLogin() {
+        let enable = !isLoginItemEnabled
+        do {
+            if enable {
+                try SMAppService.mainApp.register()
+                if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            }
+            else      { try SMAppService.mainApp.unregister() }
+            config.global.launchAtLogin = enable
+            try? store.save(config)
+        } catch {
+            NSLog("Dockman: login-item toggle failed: \(error.localizedDescription)")
+            // requiresApproval → point the user to System Settings.
+            if SMAppService.mainApp.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else {
+                // Without Dockman at login, a Replace-mode Mac starts with no Dock until the guard job runs.
+                let alert = NSAlert()
+                alert.messageText = "Dockman couldn't \(enable ? "turn on" : "turn off") Open at Login"
+                let notInApps = !Bundle.main.bundlePath.hasPrefix("/Applications/")
+                alert.informativeText = error.localizedDescription
+                    + (notInApps ? "\n\nDockman is running from \(Bundle.main.bundlePath). Move it to the Applications folder and try again." : "")
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+        onStateChanged?()
     }
 }

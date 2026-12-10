@@ -71,6 +71,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         addItem(to: menu, title: "Settings…", key: ",", action: #selector(openSettings))
         addItem(to: menu, title: "Welcome Guide", key: "", action: #selector(showWelcome))
         addItem(to: menu, title: "New Floating Dock", key: "n", action: #selector(newDock))
+        let from = NSMenuItem(title: "New Floating Dock From", action: nil, keyEquivalent: "")
+        from.submenu = NSMenu()
+        for template in DockTemplate.allCases {
+            let item = NSMenuItem(title: template.title, action: #selector(newDockFromTemplate(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = template.rawValue
+            from.submenu?.addItem(item)
+        }
+        menu.addItem(from)
         addItem(to: menu, title: "New Copy of the macOS Dock", key: "", action: #selector(newSystemDockCopy))
         let login = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
@@ -329,6 +338,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     @objc private func newSystemDockCopy() { controller.newSystemDockCopy() }
     @objc private func newDock() { controller.newDockHere() }
     @objc func bringBackMacDock() { controller.setMode(.addOn) }
+
+    @objc func newDockFromTemplate(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let template = DockTemplate(rawValue: raw) else { return }
+        controller.newDockHere(template: template)
+    }
 
     @objc func showWelcome() {
         welcomeWindow.show(current: controller.config.global.mode,

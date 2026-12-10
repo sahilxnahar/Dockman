@@ -121,7 +121,7 @@ public final class DockItemCell: NSView {
         if case .widget(.profiles) = item { setAccessibilityLabel(DockWidgets.accessibilityText(for: .profiles)) }
         if case .widget(.systemStats) = item { SystemStats.register(self) }
         if case .widget(.desktops) = item { DockWidgets.startUpdates(for: .desktops); widgetObserver = DockWidgets.observe(.desktops) { [weak self] in self?.reloadIcon() } }
-        if case .widget(let kind) = item, [.clock, .battery, .calendar, .systemStats].contains(kind) {
+        if case .widget(let kind) = item, ([.clock, .battery, .calendar, .systemStats] + WidgetTools.liveKinds).contains(kind) {
             DockWidgets.startUpdates(for: kind)
             setAccessibilityLabel(DockWidgets.accessibilityText(for: kind))
             widgetObserver = DockWidgets.observe(kind) { [weak self] in

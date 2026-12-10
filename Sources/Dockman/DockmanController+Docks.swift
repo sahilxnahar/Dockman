@@ -75,8 +75,10 @@ extension DockmanController {
     }
 
     /// A small floating Dock where the pointer is, on every desktop: drag it anywhere afterwards.
-    func newDockHere() {
-        var dock = makeDefaultDock(name: "Dock \(config.docks.count + 1)")
+    /// `template` starts it from a ready-made set of apps and widgets instead of the default five apps.
+    func newDockHere(template: DockTemplate? = nil) {
+        var dock = makeDefaultDock(name: template?.title ?? "Dock \(config.docks.count + 1)")
+        if let template { dock.items = template.items() }
         dock.appearance.floating = true
         dock.appearance.iconSize = 40
         let mouse = NSEvent.mouseLocation

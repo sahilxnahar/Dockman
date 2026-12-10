@@ -48,6 +48,8 @@ extension DockContentView {
             FileActions.clicked(from: cell)
         case .widget(.desktops):
             DesktopSwitcher.clicked(from: cell)
+        case .widget(let kind) where WidgetTools.kinds.contains(kind):
+            if !WidgetTools.click(kind) { showWidgetCard(kind, from: cell) }
         case .widget(let kind):
             DockWidgets.open(kind)
         case .app(let path, _):
@@ -153,6 +155,14 @@ extension DockContentView {
             self?.folderPopover?.performClose(nil)
         }
         showPopover(content, from: cell)
+    }
+
+    /// A tool widget's card (press and hold, or a click on Calculator and Mic & Camera).
+    @discardableResult
+    func showWidgetCard(_ kind: WidgetKind, from cell: NSView) -> Bool {
+        guard let card = WidgetTools.card(for: kind, close: { [weak self] in self?.folderPopover?.performClose(nil) }) else { return false }
+        showPopover(card, from: cell)
+        return true
     }
 
     /// Any popover anchored to a Dock cell, opening toward the screen on every edge.

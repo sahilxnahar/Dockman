@@ -62,6 +62,9 @@ struct SettingsRootView: View {
                     Button("New Right Dock") { controller.newDock(on: .right) }
                     Divider()
                     Button("New Floating Dock") { controller.newDockHere() }
+                    Menu("New Floating Dock From") {
+                        ForEach(DockTemplate.allCases, id: \.self) { t in Button(t.title) { controller.newDockHere(template: t) } }
+                    }
                 } label: { Image(systemName: "plus") }
                 .help("Add a dock: on the left or right edge of every desktop, or on this desktop")
             }

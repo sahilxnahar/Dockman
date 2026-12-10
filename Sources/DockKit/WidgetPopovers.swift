@@ -90,7 +90,7 @@ enum WidgetPopovers {
 
     // MARK: Building blocks
 
-    private static func list(title: String, rows: [NSView]) -> NSView {
+    static func list(title: String, rows: [NSView]) -> NSView {
         let header = NSTextField(labelWithString: title)
         header.font = .systemFont(ofSize: 13, weight: .semibold)
         header.textColor = .secondaryLabelColor
@@ -103,7 +103,7 @@ enum WidgetPopovers {
         return stack
     }
 
-    private static func note(_ text: String) -> NSView {
+    static func note(_ text: String) -> NSView {
         let label = NSTextField(wrappingLabelWithString: text)
         label.textColor = .secondaryLabelColor
         label.preferredMaxLayoutWidth = 290

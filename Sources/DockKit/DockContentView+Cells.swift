@@ -43,6 +43,12 @@ extension DockContentView {
             }
             if windowPreviews { installPreviewTrigger(on: cell, item: item, appPath: appPath) }
         }
+        if case .widget(let kind) = item, WidgetTools.kinds.contains(kind) {
+            cell.onLongPress = { [weak self, weak cell] in
+                guard let self, let cell else { return false }
+                return self.showWidgetCard(kind, from: cell)
+            }
+        }
         cell.onActivate = { [weak self, weak cell] in
             guard let self, let cell, !self.clickOpensPreview(cell, item: item) else { return }
             self.activate(item: item, from: cell)

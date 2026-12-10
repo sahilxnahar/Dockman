@@ -25,6 +25,9 @@ public enum DockWidgets {
         kinds.contains { k in cells[k]?.removeAll { $0.value == nil }; return !(cells[k]?.isEmpty ?? true) }
     }
 
+    /// True while a cell showing `kind` is on a Dock.
+    static func isLive(_ kind: WidgetKind) -> Bool { live([kind]) }
+
     /// Start the shared minute tick / power notifications (idempotent).
     static func startUpdates(for kind: WidgetKind) {
         switch kind {
@@ -57,7 +60,7 @@ public enum DockWidgets {
         case .desktops:
             DesktopSwitcher.startWatching()
         default:
-            break
+            WidgetTools.startUpdates(for: kind)
         }
     }
 
@@ -84,7 +87,7 @@ public enum DockWidgets {
         case .battery: return batteryImage(size: size)
         case .calendar: return calendarTile(size: size)
         case .systemStats: return SystemStats.image(size: size)
-        default:       return nil
+        default:       return WidgetTools.image(for: kind, size: size)
         }
     }
 
@@ -106,7 +109,7 @@ public enum DockWidgets {
             let active = activeProfileName?()
             return active.map { "Profile: \($0)" } ?? "Profile: none active"
         default:
-            return kind.displayName
+            return WidgetTools.accessibilityText(for: kind) ?? kind.displayName
         }
     }
 
@@ -342,6 +345,8 @@ public enum DockWidgets {
             break   // needs the cell to anchor its menu; DockContentView handles the click
         case .shelf, .recents, .clipboard, .notes, .calendar:
             break   // shown as popovers by DockContentView
+        case .nowPlaying, .timer, .calculator, .colorPicker, .keepAwake, .micCamera:
+            _ = WidgetTools.click(kind)   // DockContentView opens the card when there is no quick job
         }
     }
 }

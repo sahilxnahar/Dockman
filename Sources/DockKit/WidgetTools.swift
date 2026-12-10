@@ -290,6 +290,22 @@ enum NowPlaying {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { refresh() }
     }
 
+    /// NSAppleScript must stay on the main thread, where a busy player could stall the Dock, so ask
+    /// through osascript on this queue instead; Dockman is still the app macOS asks permission for.
+    private static func osascript(_ source: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", source]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+    }
+
     /// Ask Music or Spotify (only if already running, so nothing is launched) what is playing.
     static func refresh() {
         let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
@@ -298,12 +314,14 @@ enum NowPlaying {
             var found: Track?
             for app in apps {
                 let source = """
-                tell application "\(app)"
-                  if player state is stopped then return ""
-                  return (name of current track) & (ASCII character 31) & (artist of current track) & (ASCII character 31) & ((player state is playing) as text)
-                end tell
+                with timeout of 2 seconds
+                  tell application "\(app)"
+                    if player state is stopped then return ""
+                    return (name of current track) & (ASCII character 31) & (artist of current track) & (ASCII character 31) & ((player state is playing) as text)
+                  end tell
+                end timeout
                 """
-                guard let out = NSAppleScript(source: source)?.executeAndReturnError(nil).stringValue, !out.isEmpty else { continue }
+                guard let out = osascript(source), !out.isEmpty else { continue }
                 let parts = out.components(separatedBy: "\u{1F}")
                 guard parts.count == 3 else { continue }
                 let track = Track(app: app, title: parts[0], artist: parts[1], playing: parts[2] == "true")
